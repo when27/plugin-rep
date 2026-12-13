@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
@@ -204,7 +204,7 @@ test('validates the strict filename convention and sanitizes titles', () => {
 })
 
 test('lists historical checklists and reads a document', async () => {
-  const root = await mkdtemp(path.join(tmpdir(), 'ots-test-'))
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'ots-test-')))
   try {
     await writeFile(path.join(root, '2026-11-08-Checklist-Yesterday.md'), '- [ ] Old\n')
     await writeFile(path.join(root, '2026-11-09-Checklist-Today.md'), sample)
@@ -292,7 +292,7 @@ test('preserves CRLF when toggling a skill node', () => {
 })
 
 test('validates skill tree filenames and reads/lists trees securely', async () => {
-  const root = await mkdtemp(path.join(tmpdir(), 'ots-tree-test-'))
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'ots-tree-test-')))
   try {
     assert.equal(treeFileNameFor('C++'), 'SkillTrees-C++.md')
     assert.equal(treeFileNameFor(''), 'SkillTrees-C++.md')
@@ -371,7 +371,7 @@ test('rejects null-byte filenames and symlink escapes outside vault root', async
 // Real vaults often nest daily checklists in month folders, e.g.
 // `Checklist/November 2026/2026-11-28-Checklist-Daily.md`.
 test('discovers, creates and rolls over checklists in nested month folders', async () => {
-  const root = await mkdtemp(path.join(tmpdir(), 'ots-nested-'))
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'ots-nested-')))
   try {
     const month = path.join(root, 'Checklist', 'November 2026')
     await mkdir(month, { recursive: true })
