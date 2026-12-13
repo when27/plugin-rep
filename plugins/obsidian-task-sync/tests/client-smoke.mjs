@@ -18,9 +18,17 @@ globalThis.window = {
   __ModuleLoader__: {
     load({ id, factory }) {
       assert.equal(id, 'obsidian-task-sync')
-      exports = factory((specifier) => nodeRequire(specifier))
+      // `createPortal` renders inline here so the server renderer can draw the
+      // opened widget; everything else is the real react-dom.
+      exports = factory((specifier) =>
+        specifier === 'react-dom'
+          ? { ...nodeRequire('react-dom'), createPortal: (child) => child }
+          : nodeRequire(specifier),
+      )
     },
   },
+  innerWidth: 1400,
+  innerHeight: 900,
   addEventListener(name, listener) {
     windowListeners.set(name, listener)
   },
@@ -33,6 +41,16 @@ globalThis.window = {
     },
     setItem() {},
   },
+}
+
+// Minimal document for rendering the opened widget (title-bar inset probe and
+// body-level listeners); the portal itself is rendered inline above.
+globalThis.document = {
+  documentElement: { hasAttribute: () => false, style: { getPropertyValue: () => '' } },
+  fullscreenElement: null,
+  body: { nodeType: 1, style: {} },
+  addEventListener() {},
+  removeEventListener() {},
 }
 
 await import('../dist/client.js')
@@ -143,6 +161,16 @@ assert.match(bundle, /ots-tag/)
 
 // Launcher tool callback, validation, and throwing-tool isolation.
 launcherTools[0].onOpen()
+
+// Opening the tool must actually render the widget. A render error here is
+// exactly what the Harness slot error boundary swallows in the real app (the
+// popup just never appears), e.g. the bundled stylesheet reaching React as
+// `{ default: '...' }` instead of a string.
+{
+  const opened = renderToStaticMarkup(React.createElement(overlay.component))
+  assert.match(opened, /^<div class="ots-widget/, 'the opened widget renders its card')
+  assert.match(opened, /<style>\.ots-widget \{/, 'the widget stylesheet renders as CSS text')
+}
 assert.equal(launcherRegistry.select('obsidian-task-sync.checklist'), true)
 assert.throws(() => launcherRegistry.register({ id: ' ', label: 'Bad', onOpen() {} }), /tool\.id/)
 const disposeBroken = launcherRegistry.register({

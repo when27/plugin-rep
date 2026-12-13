@@ -42,21 +42,39 @@ function registerRoutes(
     }
   }
 
-  // Prefer a directly reachable service; otherwise wait for the dynamic inject.
-  const direct = ctx?.webServer ?? (typeof ctx?.get === 'function' ? ctx.get('webServer') : undefined)
-  if (direct !== undefined) {
-    register(direct)
-    return
-  }
+  // Cordis 4.2 THROWS on `ctx.webServer` when the plugin did not declare it in
+  // `inject` ("cannot get property ... without inject"). This module keeps
+  // `webServer` optional so the collector still runs on web-server-less
+  // surfaces, so it must reach the service only through a dynamic inject
+  // child (declared there, waits for late activation) or `ctx.get`.
   if (typeof ctx?.inject === 'function') {
     try {
-      const offInject = ctx.inject(['webServer'], (webCtx: any) => {
-        register(webCtx?.webServer ?? (typeof webCtx?.get === 'function' ? webCtx.get('webServer') : undefined))
+      const fiber = ctx.inject(['webServer'], (webCtx: any) => {
+        register(serviceOf(webCtx))
       })
-      if (typeof offInject === 'function') disposers.push(offInject)
+      if (typeof fiber === 'function') disposers.push(fiber)
+      else if (fiber && typeof fiber.dispose === 'function') disposers.push(() => void fiber.dispose())
+      return
     } catch {
-      /* no inject API: run collector-only */
+      /* no inject API: fall through to a plain lookup */
     }
+  }
+  register(typeof ctx?.get === 'function' ? safeGet(ctx) : undefined)
+}
+
+function safeGet(ctx: any): any {
+  try {
+    return ctx.get('webServer')
+  } catch {
+    return undefined
+  }
+}
+
+function serviceOf(webCtx: any): any {
+  try {
+    return webCtx?.webServer ?? safeGet(webCtx)
+  } catch {
+    return safeGet(webCtx)
   }
 }
 

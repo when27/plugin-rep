@@ -1990,7 +1990,16 @@ function ChecklistApp({ bridge, onSummary }) {
   const inputRef = useRef(null)
   const todayRef = useRef(today)
 
-  const applyDoc = useCallback((next, nextStatus = 'live') => {
+  // `live` means the SSE watch stream has said hello, not merely that a REST
+  // read succeeded: polling must keep running until the stream is proven.
+  const [streamLive, setStreamLive] = useState(false)
+  const streamLiveRef = useRef(false)
+  const markStream = useCallback((live) => {
+    streamLiveRef.current = live
+    setStreamLive(live)
+  }, [])
+
+  const applyDoc = useCallback((next, nextStatus = streamLiveRef.current ? 'live' : 'polling') => {
     docRef.current = next
     setDoc(next)
     if (next !== null) {
@@ -2019,7 +2028,7 @@ function ChecklistApp({ bridge, onSummary }) {
       if (!vault || !activeFile) return null
       try {
         const next = await bridge.request('document', { root: vault, file: activeFile })
-        applyDoc(next, fromPoll ? null : 'live')
+        applyDoc(next, fromPoll ? null : undefined)
         return next
       } catch (error) {
         const failure = asBridgeError(error)
@@ -2027,7 +2036,7 @@ function ChecklistApp({ bridge, onSummary }) {
           docRef.current = null
           setDoc(null)
           setMissing(true)
-          if (!fromPoll) setStatus('live')
+          if (!fromPoll) setStatus(streamLiveRef.current ? 'live' : 'polling')
           return null
         }
         if (!silent) showError(failure)
@@ -2118,6 +2127,7 @@ function ChecklistApp({ bridge, onSummary }) {
     if (!bridgeReady || phase !== 'ready' || vault === '' || activeFile === null) return undefined
     let disposed = false
     let unsubscribe = () => {}
+    markStream(false)
     setStatus('connecting')
     setMissing(false)
     docRef.current = null
@@ -2125,6 +2135,11 @@ function ChecklistApp({ bridge, onSummary }) {
 
     const consume = (eventName, data) => {
       if (disposed) return
+      if (eventName === 'hello') {
+        markStream(true)
+        setStatus('live')
+        return
+      }
       if (eventName === 'document' && isRecord(data)) {
         if (data.kind === 'missing') {
           docRef.current = null
@@ -2143,6 +2158,7 @@ function ChecklistApp({ bridge, onSummary }) {
         return
       }
       if (eventName === 'watch-error' || eventName === 'stream-error') {
+        markStream(false)
         setStatus('polling')
       }
     }
@@ -2155,32 +2171,39 @@ function ChecklistApp({ bridge, onSummary }) {
         else unsubscribe = dispose
       })
       .catch(() => {
-        if (!disposed) setStatus('polling')
+        if (disposed) return
+        markStream(false)
+        setStatus('polling')
       })
 
     return () => {
       disposed = true
       unsubscribe()
     }
-  }, [activeFile, applyDoc, bridge, bridgeReady, phase, refreshDocument, vault])
+  }, [activeFile, applyDoc, bridge, bridgeReady, markStream, phase, refreshDocument, vault])
 
   // Polling is a safety net for a dropped SSE stream and for EventSource being
   // blocked by a host policy. The watcher still delivers the prompt update.
   useEffect(() => {
-    if (!bridgeReady || phase !== 'ready' || vault === '' || activeFile === null || status === 'live') return undefined
+    if (!bridgeReady || phase !== 'ready' || vault === '' || activeFile === null || streamLive) return undefined
     const tick = () => {
       if (busyRef.current) return
       void refreshDocument(true, true)
+      void refreshFiles()
     }
     const timer = setInterval(tick, POLL_MS)
     return () => clearInterval(timer)
-  }, [activeFile, bridgeReady, phase, refreshDocument, status, vault])
+  }, [activeFile, bridgeReady, phase, refreshDocument, refreshFiles, streamLive, vault])
 
   // While today's file is absent, keep checking the folder so an external agent
   // (or Obsidian sync) creating it makes the widget pick it up without a click.
   useEffect(() => {
     if (!bridgeReady || phase !== 'ready' || vault === '' || activeFile !== null) return undefined
     let disposed = false
+    // No active file means no live stream is open: report the folder polling
+    // below instead of leaving the badge on "Syncing" forever.
+    markStream(false)
+    setStatus('polling')
     const check = async () => {
       try {
         const data = await bridge.request('vault/files', { root: vault })
@@ -2201,7 +2224,7 @@ function ChecklistApp({ bridge, onSummary }) {
       disposed = true
       clearInterval(timer)
     }
-  }, [activeFile, bridge, bridgeReady, phase, today, vault])
+  }, [activeFile, bridge, bridgeReady, markStream, phase, today, vault])
 
   // Keep relative timestamps honest, and roll over at local midnight.
   useEffect(() => {
@@ -3308,7 +3331,16 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {
   const loadedFor = useRef(null)
   const canvasRef = useRef(null)
 
-  const applyDoc = useCallback((next, nextStatus = 'live') => {
+  // `live` means the SSE watch stream has said hello, not merely that a REST
+  // read succeeded: polling must keep running until the stream is proven.
+  const [streamLive, setStreamLive] = useState(false)
+  const streamLiveRef = useRef(false)
+  const markStream = useCallback((live) => {
+    streamLiveRef.current = live
+    setStreamLive(live)
+  }, [])
+
+  const applyDoc = useCallback((next, nextStatus = streamLiveRef.current ? 'live' : 'polling') => {
     docRef.current = next
     setDoc(next)
     if (next !== null) {
@@ -3332,7 +3364,7 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {
       if (vault === '' || activeFile === null) return null
       try {
         const next = await bridge.request('tree/document', { root: vault, file: activeFile })
-        applyDoc(next, fromPoll ? null : 'live')
+        applyDoc(next, fromPoll ? null : undefined)
         return next
       } catch (error) {
         const failure = asBridgeError(error)
@@ -3428,12 +3460,18 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {
     if (phase !== 'ready' || vault === '' || activeFile === null || loadedFor.current !== vault) return undefined
     let disposed = false
     let unsubscribe = () => {}
+    markStream(false)
     setStatus('connecting')
     docRef.current = null
     setDoc(null)
 
     const consume = (eventName, data) => {
       if (disposed) return
+      if (eventName === 'hello') {
+        markStream(true)
+        setStatus('live')
+        return
+      }
       if (eventName === 'tree' && isRecord(data)) {
         if (data.kind === 'missing') {
           docRef.current = null
@@ -3449,7 +3487,10 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {
         setTrees(data.trees)
         return
       }
-      if (eventName === 'watch-error' || eventName === 'stream-error') setStatus('polling')
+      if (eventName === 'watch-error' || eventName === 'stream-error') {
+        markStream(false)
+        setStatus('polling')
+      }
     }
 
     void refreshTree(true)
@@ -3460,25 +3501,27 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {
         else unsubscribe = dispose
       })
       .catch(() => {
-        if (!disposed) setStatus('polling')
+        if (disposed) return
+        markStream(false)
+        setStatus('polling')
       })
 
     return () => {
       disposed = true
       unsubscribe()
     }
-  }, [activeFile, applyDoc, bridge, phase, refreshTree, vault])
+  }, [activeFile, applyDoc, bridge, markStream, phase, refreshTree, vault])
 
   // Polling safety net when the live stream is unavailable.
   useEffect(() => {
-    if (!active || phase !== 'ready' || vault === '' || activeFile === null || status === 'live') return undefined
+    if (!active || phase !== 'ready' || vault === '' || activeFile === null || streamLive) return undefined
     const timer = setInterval(() => {
       if (busyRef.current) return
       void refreshTree(true, true)
       void refreshTreeList()
     }, POLL_MS)
     return () => clearInterval(timer)
-  }, [active, activeFile, phase, refreshTree, refreshTreeList, status, vault])
+  }, [active, activeFile, phase, refreshTree, refreshTreeList, streamLive, vault])
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 15_000)
@@ -3534,6 +3577,12 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {
       }),
     )
   }
+
+  // Hooks must run in the same order on every render: compute the layout
+  // before any of the phase early-returns below, or the first render that
+  // reaches the tree view throws "Rendered more hooks than during the
+  // previous render" and the whole skill-tree view crashes.
+  const layout = useMemo(() => (doc === null ? null : layoutSkillTree(doc)), [doc])
 
   if (phase === 'novault') {
     return createElement(
@@ -3608,7 +3657,6 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {
     )
   }
 
-  const layout = useMemo(() => layoutSkillTree(doc), [doc])
   const earned = doc.earnedPoints
   const total = doc.totalPoints
   const rank = rankFor(earned)

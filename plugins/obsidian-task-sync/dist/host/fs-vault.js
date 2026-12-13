@@ -75,11 +75,17 @@ export async function inspectContainedFile(root, full, notRegularMsg = 'Not a re
     }
     throw error
   }
-  if (linkInfo.isSymbolicLink()) {
-    const targetReal = await realpath(full)
-    if (!isInsideRoot(root, targetReal)) {
-      throw new HttpError(400, 'invalid-file', 'Symlinks pointing outside the Obsidian folder are blocked')
-    }
+  // Resolve every segment, not just the last: with nested checklist folders a
+  // symlinked or junctioned *directory* on the way could otherwise lead outside.
+  const targetReal = await realpath(full)
+  if (!isInsideRoot(root, targetReal)) {
+    throw new HttpError(
+      400,
+      'invalid-file',
+      linkInfo.isSymbolicLink()
+        ? 'Symlinks pointing outside the Obsidian folder are blocked'
+        : 'The file must live inside the Obsidian folder',
+    )
   }
   const info = await stat(full)
   if (!info.isFile()) {

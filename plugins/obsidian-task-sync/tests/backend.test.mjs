@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
+  __createChecklist,
+  __rolloverTasks,
+  folderForDate,
   appendTaskLinesToContent,
   appendTaskToContent,
   defaultTreeMarkdown,
@@ -192,6 +195,7 @@ test('validates the strict filename convention and sanitizes titles', () => {
     file: '2026-11-09-Checklist-Work.md',
     date: '2026-11-09',
     title: 'Work',
+    folder: '',
   })
   assert.equal(parseChecklistFileName('2026-11-09-notes.md'), null)
   assert.equal(parseChecklistFileName('2026-02-30-Checklist-Nope.md'), null)
@@ -362,4 +366,74 @@ test('rejects null-byte filenames and symlink escapes outside vault root', async
     await rm(root, { recursive: true, force: true })
     await rm(outside, { recursive: true, force: true })
   }
+})
+
+// Real vaults often nest daily checklists in month folders, e.g.
+// `Checklist/November 2026/2026-11-28-Checklist-Daily.md`.
+test('discovers, creates and rolls over checklists in nested month folders', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ots-nested-'))
+  try {
+    const month = path.join(root, 'Checklist', 'November 2026')
+    await mkdir(month, { recursive: true })
+    await mkdir(path.join(root, '.obsidian'), { recursive: true })
+    await writeFile(path.join(month, '2026-11-28-Checklist-Daily.md'), '# 2026-11-28 · Daily\n\n- [ ] Carry me\n- [x] Done\n')
+    await writeFile(path.join(month, '2026-11-20-Checklist-Daily.md'), '- [ ] Old\n')
+    await writeFile(path.join(root, '.obsidian', '2026-11-29-Checklist-Hidden.md'), '- [ ] hidden\n')
+
+    const files = await listChecklists(root)
+    assert.deepEqual(
+      files.map((file) => file.file),
+      ['Checklist/November 2026/2026-11-28-Checklist-Daily.md', 'Checklist/November 2026/2026-11-20-Checklist-Daily.md'],
+    )
+    const document = await readDocument(root, 'Checklist/November 2026/2026-11-28-Checklist-Daily.md')
+    assert.equal(document.totalCount, 2)
+    // Windows-style separators from a client are normalized.
+    assert.equal((await readDocument(root, 'Checklist\\November 2026\\2026-11-28-Checklist-Daily.md')).totalCount, 2)
+
+    // Creating today's checklist follows the month-folder convention.
+    const created = await __createChecklist({ root, date: '2026-12-12', title: 'Daily' })
+    assert.equal(created.file, 'Checklist/December 2026/2026-12-12-Checklist-Daily.md')
+    assert.ok((await stat(path.join(root, 'Checklist', 'December 2026', '2026-12-12-Checklist-Daily.md'))).isFile())
+    // Creating it again returns the same file instead of a duplicate at the root.
+    const again = await __createChecklist({ root, date: '2026-12-12', title: 'Daily' })
+    assert.equal(again.file, created.file)
+
+    // Rollover across a month boundary lands in the next month's folder.
+    const nov30 = path.join(month, '2026-11-30-Checklist-Daily.md')
+    await writeFile(nov30, '# 2026-11-30 · Daily\n\n- [ ] Next month\n')
+    const rolled = await __rolloverTasks({ root, file: 'Checklist/November 2026/2026-11-30-Checklist-Daily.md' })
+    assert.equal(rolled.moved, 1)
+    assert.equal(rolled.tomorrow.file, 'Checklist/December 2026/2026-12-01-Checklist-Daily.md')
+    assert.match(await readFile(path.join(root, 'Checklist', 'December 2026', '2026-12-01-Checklist-Daily.md'), 'utf8'), /- \[ \] Next month/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('rejects nested checklist paths that escape or hide', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ots-escape-'))
+  try {
+    for (const bad of [
+      '../2026-11-28-Checklist-Daily.md',
+      'Checklist/../../2026-11-28-Checklist-Daily.md',
+      '.obsidian/2026-11-28-Checklist-Daily.md',
+      'C:/Windows/2026-11-28-Checklist-Daily.md',
+      '/etc/2026-11-28-Checklist-Daily.md',
+      'Checklist//2026-11-28-Checklist-Daily.md',
+      'Checklist/notes.md',
+      'a/b/c/d/e/2026-11-28-Checklist-Daily.md',
+    ]) {
+      await assert.rejects(readDocument(root, bad), (error) => error.code === 'invalid-file', bad)
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('folderForDate maps month folders and keeps other folders', () => {
+  assert.equal(folderForDate('Checklist/November 2026/2026-11-28-Checklist-Daily.md', '2027-01-03'), 'Checklist/January 2027')
+  assert.equal(folderForDate('Logs/2026-11/2026-11-28-Checklist-Daily.md', '2026-12-01'), 'Logs/2026-12')
+  assert.equal(folderForDate('Daily/2026-11-28-Checklist-Daily.md', '2026-12-01'), 'Daily')
+  assert.equal(folderForDate('2026-11-28-Checklist-Daily.md', '2026-12-01'), '')
+  assert.equal(folderForDate(undefined, '2026-12-01'), '')
 })

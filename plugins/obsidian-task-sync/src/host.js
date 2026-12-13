@@ -5,13 +5,15 @@
 // owns every read, write and watch of the Obsidian checklist folder.
 //
 // The route is deliberately small: every request names one managed operation,
-// a vault root and (where relevant) a filename from the strict
-// `YYYY-MM-DD-Checklist-<Title>.md` convention. No endpoint accepts an arbitrary
-// path, so the public surface cannot be turned into a general file browser.
+// a vault root and (where relevant) a vault-relative checklist path whose file
+// name follows the strict `YYYY-MM-DD-Checklist-<Title>.md` convention. Checklists
+// may sit in nested folders (e.g. `Checklist/November 2026/...`); every path is
+// validated segment by segment and resolved inside the vault, so the public
+// surface cannot be turned into a general file browser.
 
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { watch } from 'node:fs'
-import { readdir, stat } from 'node:fs/promises'
+import { mkdir, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import {
   atomicWrite,
@@ -41,6 +43,19 @@ const MAX_TREE_NODES = 2000
 const MAX_BODY_BYTES = 1024 * 1024
 const MAX_TASK_TEXT = 500
 const MAX_TITLE = 60
+// Checklist discovery walks the vault this deep (vault root = depth 0), so a
+// layout like `Checklist/November 2026/<file>` (depth 2) is found. Hidden
+// folders (.obsidian, .trash, .git) are skipped and the walk is bounded.
+const MAX_CHECKLIST_DEPTH = 4
+const MAX_SCAN_DIRECTORIES = 2000
+const SKIPPED_DIRECTORIES = new Set(['node_modules'])
+const MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+]
+const MONTH_FOLDER_RE = new RegExp(`^(${MONTH_NAMES.join('|')}) (\\d{4})$`, 'i')
+const YEAR_MONTH_FOLDER_RE = /^(\d{4})-(\d{2})$/
+const INVALID_SEGMENT_RE = /[<>:"|?*]/
 
 const BOOT_GLOBAL = '__OBSIDIAN_TASK_SYNC__'
 const API_VERSION = 1
@@ -105,6 +120,14 @@ export function apply(ctx) {
 
   ctx.effect(() => closeActiveStreams, 'obsidian-task-sync: close active watch streams')
   return closeActiveStreams
+}
+
+/** Test seams: the managed write operations, exercised without HTTP. */
+export function __createChecklist(body) {
+  return createChecklist(body)
+}
+export function __rolloverTasks(body) {
+  return rolloverTasks(body)
 }
 
 /** Test seam: the per-process bridge token. Not exposed over HTTP. */
@@ -569,14 +592,22 @@ function watchEvents(request, url) {
       await publishTrees()
 
       try {
-        watcher = watch(watchRoot, { persistent: false }, (_eventType, filename) => {
+        const onChange = (_eventType, filename) => {
           if (filename === null || filename === undefined) {
             schedule()
             return
           }
-          const changed = String(filename)
+          const changed = String(filename).replace(/\\/g, '/')
+          if (changed.startsWith('.') || changed.includes('/.')) return
           if (changed === file || changed.toLowerCase().endsWith('.md')) schedule()
-        })
+        }
+        // Checklists may live in nested month folders, so watch recursively
+        // (Windows, macOS and Linux on Node 20+); fall back to the top level.
+        try {
+          watcher = watch(watchRoot, { persistent: false, recursive: true }, onChange)
+        } catch {
+          watcher = watch(watchRoot, { persistent: false }, onChange)
+        }
         watcher.on('error', () => {
           send('watch-error', {
             kind: 'error',
@@ -638,18 +669,32 @@ async function requireDocument(rawRoot, rawFile) {
   return readDocument(root, rawFile)
 }
 
+// A checklist id is a vault-relative path with `/` separators. Every folder
+// segment must be an ordinary, visible name and the last segment must follow the
+// checklist filename convention; absolute paths, `.`/`..`, hidden segments and
+// reserved Windows characters are refused before any filesystem access.
 function requireChecklistFile(rawFile) {
   if (typeof rawFile !== 'string') {
     throw new HttpError(400, 'invalid-file', 'Choose a checklist file')
   }
-  const file = rawFile.trim()
+  const file = rawFile.trim().replace(/\\/g, '/')
+  const segments = file.split('/')
+  const name = segments[segments.length - 1]
   if (
     file.length === 0 ||
+    file.length > 1024 ||
     hasControlChars(file) ||
-    path.basename(file) !== file ||
-    file.includes('/') ||
-    file.includes('\\') ||
-    !FILE_RE.test(file)
+    path.isAbsolute(file) ||
+    /^[A-Za-z]:/.test(file) ||
+    segments.length > MAX_CHECKLIST_DEPTH + 1 ||
+    segments.some(
+      (segment) =>
+        segment.length === 0 ||
+        segment.startsWith('.') ||
+        segment !== segment.trim() ||
+        INVALID_SEGMENT_RE.test(segment),
+    ) ||
+    !FILE_RE.test(name)
   ) {
     throw new HttpError(
       400,
@@ -662,7 +707,7 @@ function requireChecklistFile(rawFile) {
 
 function checklistPath(root, rawFile) {
   const file = requireChecklistFile(rawFile)
-  const full = path.resolve(root, file)
+  const full = path.resolve(root, ...file.split('/'))
   if (!isInsideRoot(root, full)) {
     throw new HttpError(400, 'invalid-file', 'The checklist file must live inside the Obsidian folder')
   }
@@ -670,11 +715,53 @@ function checklistPath(root, rawFile) {
 }
 
 export function parseChecklistFileName(file) {
-  const match = FILE_RE.exec(file)
+  const slash = file.lastIndexOf('/')
+  const name = slash === -1 ? file : file.slice(slash + 1)
+  const match = FILE_RE.exec(name)
   if (match === null) return null
   const date = `${match[1]}-${match[2]}-${match[3]}`
   if (!isCalendarDate(date)) return null
-  return { file, date, title: match[4] }
+  return { file, date, title: match[4], folder: slash === -1 ? '' : file.slice(0, slash) }
+}
+
+// Where a new checklist for `date` belongs, following the folder of a reference
+// checklist (the newest one, or the day being rolled over). A month folder such
+// as `Checklist/November 2026` or `Checklist/2026-11` becomes the same-shaped
+// folder for the new date's month; any other folder is reused as-is.
+export function folderForDate(referenceFile, date) {
+  if (typeof referenceFile !== 'string' || referenceFile === '') return ''
+  const parsed = parseChecklistFileName(referenceFile)
+  if (parsed === null || parsed.folder === '') return ''
+  const segments = parsed.folder.split('/')
+  const last = segments[segments.length - 1]
+  const [year, month] = date.split('-')
+  const named = MONTH_FOLDER_RE.exec(last)
+  if (named !== null) {
+    const monthName = MONTH_NAMES[Number(month) - 1]
+    const isLower = named[1] === named[1].toLowerCase()
+    segments[segments.length - 1] = `${isLower ? monthName.toLowerCase() : monthName} ${year}`
+  } else if (YEAR_MONTH_FOLDER_RE.test(last)) {
+    segments[segments.length - 1] = `${year}-${month}`
+  }
+  return segments.join('/')
+}
+
+function joinChecklistPath(folder, name) {
+  return folder === '' ? name : `${folder}/${name}`
+}
+
+// Create (inside the vault) the folder a new checklist will be written to.
+async function ensureChecklistFolder(root, file) {
+  const { full } = checklistPath(root, file)
+  const directory = path.dirname(full)
+  if (directory !== root && !isInsideRoot(root, directory)) {
+    throw new HttpError(400, 'invalid-file', 'The checklist file must live inside the Obsidian folder')
+  }
+  try {
+    await mkdir(directory, { recursive: true })
+  } catch {
+    throw new HttpError(500, 'create-failed', 'The checklist folder could not be created')
+  }
 }
 
 export function fileNameFor(date, title) {
@@ -722,26 +809,43 @@ export function nextCalendarDate(value) {
 }
 
 export async function listChecklists(root) {
-  let entries
-  try {
-    entries = await readdir(root, { withFileTypes: true })
-  } catch {
-    throw new HttpError(404, 'vault-missing', 'The Obsidian folder cannot be read')
-  }
   const files = []
-  for (const entry of entries) {
-    if (!entry.isFile()) continue
-    const parsed = parseChecklistFileName(entry.name)
-    if (parsed === null) continue
+  // Breadth-first, bounded walk. Dirent.isDirectory() does not follow symlinks
+  // or junctions, so a linked folder can never lead the scan outside the vault.
+  const queue = [{ directory: root, relative: '', depth: 0 }]
+  let scanned = 0
+  while (queue.length > 0 && scanned < MAX_SCAN_DIRECTORIES) {
+    const { directory, relative, depth } = queue.shift()
+    scanned += 1
+    let entries
     try {
-      const info = await stat(path.join(root, entry.name))
-      files.push({
-        ...parsed,
-        bytes: info.size,
-        updatedAt: info.mtimeMs,
-      })
+      entries = await readdir(directory, { withFileTypes: true })
     } catch {
-      // A file removed during the scan simply drops out of this listing.
+      if (depth === 0) throw new HttpError(404, 'vault-missing', 'The Obsidian folder cannot be read')
+      continue
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue
+      const childRelative = relative === '' ? entry.name : `${relative}/${entry.name}`
+      if (entry.isDirectory()) {
+        if (depth < MAX_CHECKLIST_DEPTH && !SKIPPED_DIRECTORIES.has(entry.name)) {
+          queue.push({ directory: path.join(directory, entry.name), relative: childRelative, depth: depth + 1 })
+        }
+        continue
+      }
+      if (!entry.isFile()) continue
+      const parsed = parseChecklistFileName(childRelative)
+      if (parsed === null) continue
+      try {
+        const info = await stat(path.join(directory, entry.name))
+        files.push({
+          ...parsed,
+          bytes: info.size,
+          updatedAt: info.mtimeMs,
+        })
+      } catch {
+        // A file removed during the scan simply drops out of this listing.
+      }
     }
   }
   files.sort((left, right) => {
@@ -1118,11 +1222,14 @@ async function rolloverTasks(body) {
 
   const tomorrowDate = nextCalendarDate(current.date)
   const existing = checklistForDate(files, tomorrowDate)
-  const tomorrowFile = existing?.file ?? fileNameFor(tomorrowDate, current.title)
-  const tomorrowFull = path.join(root, tomorrowFile)
+  const tomorrowFile =
+    existing?.file ??
+    joinChecklistPath(folderForDate(current.file, tomorrowDate), fileNameFor(tomorrowDate, current.title))
+  const tomorrowFull = checklistPath(root, tomorrowFile).full
   let tomorrowContent
   let created = false
   if (existing === null) {
+    await ensureChecklistFolder(root, tomorrowFile)
     tomorrowContent = `# ${tomorrowDate} · ${sanitizeTitle(current.title)}\n\n`
     created = true
   } else {
@@ -1187,8 +1294,13 @@ async function mutateDocument(body, mutate) {
 async function createChecklist(body) {
   const root = await requireRoot(body.root)
   const date = typeof body.date === 'string' ? body.date : ''
-  const file = fileNameFor(date, body.title)
-  const full = path.join(root, file)
+  const name = fileNameFor(date, body.title)
+  const files = await listChecklists(root)
+  const already = files.find((entry) => entry.file === name || entry.file.endsWith(`/${name}`))
+  if (already !== undefined) return readDocument(root, already.file)
+  const file = joinChecklistPath(folderForDate(files[0]?.file, date), name)
+  const { full } = checklistPath(root, file)
+  await ensureChecklistFolder(root, file)
   try {
     const existing = await stat(full)
     if (existing.isFile()) return readDocument(root, file)

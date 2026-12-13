@@ -78,7 +78,12 @@ async function buildClientFactoryBody() {
   for (const file of files) {
     const source = await readFile(file, 'utf8')
     const code = file.endsWith('.css')
-      ? `module.exports = { default: ${JSON.stringify(source.replace(/\r\n/g, '\n'))} };`
+      ? // `__esModule` is required: the transpiled `import CSS from './x.css'` goes
+        // through `__importDefault`, which would otherwise wrap this object again
+        // and hand React `{ default: '...' }` as the <style> child — a render
+        // crash that the Harness slot error boundary silently swallows, so the
+        // widget simply never appears.
+        `module.exports = { __esModule: true, default: ${JSON.stringify(source.replace(/\r\n/g, '\n'))} };`
       : transpile(file, source)
     const id = moduleIdFor(file)
     const dir = posix.dirname(id)

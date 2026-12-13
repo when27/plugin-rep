@@ -57,7 +57,20 @@ eq(resolveRecordsPath(), path.join(scratch, 'usage-popup', 'usage-records.jsonl'
 const handlers = {}
 let routeHandler = null
 let disposed = null
-const fakeCtx = {
+// Cordis 4.2 throws on reading a service the plugin did not declare in
+// `inject` ("cannot get property ... without inject"). Model that strictly so a
+// direct `ctx.webServer` read fails here exactly as it does in the real Host.
+const UNDECLARED_SERVICES = new Set(['webServer', 'connection', 'sessions'])
+const strict = (target) =>
+  new Proxy(target, {
+    get(obj, prop, receiver) {
+      if (typeof prop === 'string' && UNDECLARED_SERVICES.has(prop)) {
+        throw new Error(`cannot get property "${prop}" without inject`)
+      }
+      return Reflect.get(obj, prop, receiver)
+    },
+  })
+const fakeCtx = strict({
   on(name, fn) {
     handlers[name] = fn
     return () => {}
@@ -77,7 +90,7 @@ const fakeCtx = {
     const d = fn()
     return typeof d === 'function' ? d : () => {}
   },
-}
+})
 
 disposed = host.apply(fakeCtx)
 check(typeof disposed === 'function', 'apply() returns a disposer')
