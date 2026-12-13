@@ -4,14 +4,12 @@
 // with a fake Cordis context, reads the usage route payload, then feeds that
 // payload through the REAL client source transpiled in memory (same harness as
 // test/logic.test.mjs). No npm install, no network, no running host.
-import { createRequire } from 'node:module'
-import fs from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { loadClientModule } from './_harness.mjs'
 
-const require = createRequire(import.meta.url)
 const here = path.dirname(fileURLToPath(import.meta.url))
 const pluginRoot = path.resolve(here, '..')
 
@@ -176,137 +174,7 @@ eq(record.id, `h:${record.seq}`, 'record id contract h:<seq>')
 // ---------------------------------------------------------------------------
 // d. Client half: transpile the REAL src/index.tsx (same harness as logic.test).
 // ---------------------------------------------------------------------------
-const workspace = path.resolve(here, '..', '..', '..')
-const tsEntry = path.join(workspace, 'usage-popup', 'node_modules', 'typescript')
-let ts
-try {
-  ts = require(tsEntry)
-} catch (error) {
-  console.error(`Cannot load typescript from ${tsEntry}: ${error.message}`)
-  process.exit(1)
-}
-
-const sourcePath = path.join(pluginRoot, 'src', 'index.tsx')
-const source = fs.readFileSync(sourcePath, 'utf8')
-const js = ts.transpileModule(source, {
-  compilerOptions: {
-    target: 'ES2022',
-    module: 'CommonJS',
-    jsx: ts.JsxEmit.ReactJSX,
-    esModuleInterop: true,
-  },
-}).outputText
-
-const store = new Map()
-const localStorageStub = {
-  get length() {
-    return store.size
-  },
-  key(index) {
-    return Array.from(store.keys())[index] ?? null
-  },
-  getItem(key) {
-    return store.has(key) ? store.get(key) : null
-  },
-  setItem(key, value) {
-    store.set(key, String(value))
-  },
-  removeItem(key) {
-    store.delete(key)
-  },
-  clear() {
-    store.clear()
-  },
-}
-
-const windowStub = {
-  localStorage: localStorageStub,
-  btoa: (value) => Buffer.from(String(value), 'binary').toString('base64'),
-  atob: (value) => Buffer.from(String(value), 'base64').toString('binary'),
-  addEventListener() {},
-  removeEventListener() {},
-  dispatchEvent() {},
-  setTimeout,
-  clearTimeout,
-  setInterval,
-  clearInterval,
-  requestAnimationFrame: (fn) => setTimeout(fn, 0),
-  cancelAnimationFrame() {},
-  innerWidth: 1280,
-  innerHeight: 800,
-  getComputedStyle: () => ({ getPropertyValue: () => '' }),
-  confirm: () => false,
-}
-
-const documentStub = {
-  body: {},
-  documentElement: { hasAttribute: () => false },
-  querySelector: () => null,
-  querySelectorAll: () => [],
-  addEventListener() {},
-  removeEventListener() {},
-  visibilityState: 'visible',
-}
-
-class BroadcastChannelStub {
-  postMessage() {}
-  addEventListener() {}
-  removeEventListener() {}
-  close() {}
-}
-
-const fetchStub = () => Promise.reject(new Error('no network in tests'))
-
-const reactStub = {
-  Fragment: Symbol('Fragment'),
-  createElement: () => ({}),
-  useEffect() {},
-  useLayoutEffect() {},
-  useMemo: (factory) => factory(),
-  useRef: (value) => ({ current: value }),
-  useState: (value) => [typeof value === 'function' ? value() : value, () => {}],
-}
-const jsxRuntimeStub = {
-  Fragment: Symbol('Fragment'),
-  jsx: () => ({}),
-  jsxs: () => ({}),
-  jsxDEV: () => ({}),
-}
-const reactDomStub = { createPortal: () => ({}) }
-
-const stubRequire = (id) => {
-  if (id === 'react') return reactStub
-  if (id === 'react/jsx-runtime') return jsxRuntimeStub
-  if (id === 'react-dom') return reactDomStub
-  throw new Error(`unexpected require("${id}")`)
-}
-
-const moduleRecord = { exports: {} }
-const evaluate = new Function(
-  'require',
-  'module',
-  'exports',
-  'window',
-  'document',
-  'localStorage',
-  'BroadcastChannel',
-  'fetch',
-  'navigator',
-  js,
-)
-evaluate(
-  stubRequire,
-  moduleRecord,
-  moduleRecord.exports,
-  windowStub,
-  documentStub,
-  localStorageStub,
-  BroadcastChannelStub,
-  fetchStub,
-  { userAgent: 'usage-popup-integration-test' },
-)
-
-const lib = moduleRecord.exports
+const { plugin: lib, localStorageStub } = await loadClientModule()
 for (const name of ['entriesForHostRecords', 'entryCostRmb', 'usageCostRmb', 'apiSpendInWindow', 'planReconciliation']) {
   check(typeof lib[name] === 'function', `client exports ${name}()`)
 }

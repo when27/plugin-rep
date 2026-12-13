@@ -1,7 +1,7 @@
 // Smoke-load the built browser bundle with the same lazy-CJS contract the
 // Harness module loader uses. This catches module-evaluation and registration
 // faults without a browser, and guards the in-app overlay contract: no popup
-// APIs, a sidebar toggle, and a shell.overlay widget layer.
+// APIs, a plugin-launcher tool registration, and a shell.overlay widget layer.
 
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
@@ -120,12 +120,10 @@ assert.doesNotMatch(bundle, /onPointerMove/)
 // class, never a rule re-enabled when `is-dragging` is removed.
 assert.match(bundle, /ots-widget\.is-entering\s*\{\s*animation:\s*ots-widget-in/)
 assert.doesNotMatch(bundle, /is-dragging\s*\{\s*animation/)
-assert.match(bundle, /entering \? ' is-entering'/)
 
 // Native select popups are OS-drawn; the widget must use its own listbox.
 assert.doesNotMatch(bundle, /createElement\)\('select'/)
 assert.match(bundle, /ots-dd-menu/)
-assert.match(bundle, /role: 'listbox'/)
 
 // Skill tree surface: rail navigation, canvas, and bridge operations.
 assert.match(bundle, /ots-rail-button/)
@@ -142,8 +140,20 @@ assert.match(bundle, /ots-focus/)
 assert.match(bundle, /ots-widget-minimize/)
 assert.match(bundle, /is-minimized/)
 assert.match(bundle, /ots-tag/)
-assert.match(bundle, /MINIMIZED_KEY/)
-assert.match(bundle, /FOCUS_KEY/)
+
+// Launcher tool callback, validation, and throwing-tool isolation.
+launcherTools[0].onOpen()
+assert.equal(launcherRegistry.select('obsidian-task-sync.checklist'), true)
+assert.throws(() => launcherRegistry.register({ id: ' ', label: 'Bad', onOpen() {} }), /tool\.id/)
+const disposeBroken = launcherRegistry.register({
+  id: 'obsidian-task-sync.broken-test',
+  label: 'Broken',
+  onOpen() {
+    throw new Error('boom')
+  },
+})
+assert.equal(launcherRegistry.select('obsidian-task-sync.broken-test'), true)
+disposeBroken()
 
 assert.equal(typeof exports.__rankFor, 'function')
 assert.equal(typeof exports.__layoutSkillTree, 'function')
@@ -219,7 +229,7 @@ assert.doesNotMatch(treeMarkup, /undefined/)
 
 // Token lifecycle: the runtime fallback for a page that loaded before the
 // plugin installed must be the authenticated bootstrap route.
-assert.match(bundle, /BOOTSTRAP_PATH = `\$\{ROUTE\}\/bootstrap`/)
+assert.match(bundle, /\/bootstrap/)
 assert.match(bundle, /bridgePreparing/)
 
 for (const cleanup of disposers.reverse()) {

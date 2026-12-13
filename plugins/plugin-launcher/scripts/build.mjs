@@ -9,9 +9,9 @@
 // Usage: npm run build
 
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..')
@@ -19,31 +19,12 @@ const sourcePath = join(root, 'src', 'index.tsx')
 const hostPath = join(root, 'src', 'host.js')
 const outDir = join(root, 'dist')
 
-async function resolveTypeScript() {
-  const candidates = [
-    join(root, 'node_modules', 'typescript'),
-    join(root, '..', 'obsidian-task-sync', 'node_modules', 'typescript'),
-    join(root, '..', '..', 'usage-popup', 'node_modules', 'typescript'),
-  ]
-  for (const candidate of candidates) {
-    const entry = join(candidate, 'lib', 'typescript.js')
-    if (existsSync(entry)) {
-      const module = await import(pathToFileURL(entry).href)
-      return module.default ?? module
-    }
-  }
-  throw new Error(
-    `typescript not found; looked in:\n${candidates.map((candidate) => `  ${candidate}`).join('\n')}`,
-  )
-}
-
 const [source, hostSource, manifestText] = await Promise.all([
   readFile(sourcePath, 'utf8'),
   readFile(hostPath, 'utf8'),
   readFile(join(root, 'package.json'), 'utf8'),
 ])
 const manifest = JSON.parse(manifestText)
-const ts = await resolveTypeScript()
 
 const compiled = ts.transpileModule(source, {
   fileName: sourcePath,

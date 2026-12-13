@@ -16,17 +16,6 @@ import type {
   UsageStore,
 } from './store.js'
 
-export const SERVER_TOOL_NAMES: ReadonlySet<string> = new Set([
-  'deepseek_web_search',
-  'deepseek_read_url',
-  'web_search',
-  'read_url',
-  'toolSearch',
-  'toolFetch',
-  'tool_search',
-  'tool_fetch',
-])
-
 export const FEE_PER_SERVER_TOOL_REQUEST_USD = 0.00075
 /** Wire and session-event paths may both observe one server-tool request. */
 export const TOOL_FEE_DEDUPE_WINDOW_MS = 5_000
@@ -141,7 +130,7 @@ export function readSessionMeta(session: any): SessionMeta {
 
 export function normalizeUsage(usage: any): NormalizedUsage {
   const int = (value: unknown): number =>
-    typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : 0
+    typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0
   const total = usage?.totalTokens
   return {
     inputTokens: int(usage?.inputTokens),
@@ -150,7 +139,7 @@ export function normalizeUsage(usage: any): NormalizedUsage {
     cacheReadTokens: int(usage?.cacheReadTokens),
     cacheWriteTokens: int(usage?.cacheWriteTokens),
     totalTokens:
-      typeof total === 'number' && Number.isFinite(total) ? Math.trunc(total) : null,
+      typeof total === 'number' && Number.isFinite(total) ? Math.max(0, Math.trunc(total)) : null,
   }
 }
 
@@ -251,7 +240,13 @@ export class Collector {
    */
   observeSession(session: any, event: any): UsageRecord | null {
     const sessionId = asString(session?.id) ?? asString(session?.header?.id)
-    if (sessionId !== null) this.sessions.set(sessionId, readSessionMeta(session))
+    if (sessionId !== null) {
+      this.sessions.set(sessionId, readSessionMeta(session))
+      if (this.sessions.size > 2_000) {
+        const oldest = this.sessions.keys().next()
+        if (!oldest.done) this.sessions.delete(oldest.value)
+      }
+    }
     if (event?.type === 'tool/call') return this.observeToolCall(sessionId, event)
     if (event?.type === 'tool/result') return this.observeToolResult(sessionId, event)
     return null
@@ -283,7 +278,12 @@ export class Collector {
     const dedupeKey = `${sessionId ?? ''}\u0000${pending.name}\u0000${callId}`
     if (this.emittedTools.has(dedupeKey)) return null
     this.emittedTools.add(dedupeKey)
-    if (this.emittedTools.size > 10_000) this.emittedTools.clear()
+    if (this.emittedTools.size > 10_000) {
+      for (const oldKey of this.emittedTools) {
+        this.emittedTools.delete(oldKey)
+        if (this.emittedTools.size <= 5_000) break
+      }
+    }
     const success = message?.isError !== true && data?.error === undefined
     // Failed tool calls are not billed: never invent a fee for an error result.
     if (!success) return null

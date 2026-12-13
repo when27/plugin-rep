@@ -23,13 +23,20 @@ function warn(ctx: any, message: string): void {
   }
 }
 
-function registerRoutes(ctx: any, handler: (req: any, res: any) => void | Promise<void>): Array<() => void> {
-  const disposers: Array<() => void> = []
+function registerRoutes(
+  ctx: any,
+  handler: (req: any, res: any) => void | Promise<void>,
+  disposers: Array<() => void>,
+  isDisposed: () => boolean,
+): void {
   const register = (webServer: any): void => {
     try {
-      if (!webServer || typeof webServer.register !== 'function') return
+      if (isDisposed() || !webServer || typeof webServer.register !== 'function') return
       const dispose = webServer.register({ kind: 'prefix', path: ROUTE_PREFIX, handler })
-      if (typeof dispose === 'function') disposers.push(dispose)
+      if (typeof dispose === 'function') {
+        if (isDisposed()) dispose()
+        else disposers.push(dispose)
+      }
     } catch {
       /* no web server on this surface */
     }
@@ -39,22 +46,33 @@ function registerRoutes(ctx: any, handler: (req: any, res: any) => void | Promis
   const direct = ctx?.webServer ?? (typeof ctx?.get === 'function' ? ctx.get('webServer') : undefined)
   if (direct !== undefined) {
     register(direct)
-    return disposers
+    return
   }
   if (typeof ctx?.inject === 'function') {
     try {
-      ctx.inject(['webServer'], (webCtx: any) => {
+      const offInject = ctx.inject(['webServer'], (webCtx: any) => {
         register(webCtx?.webServer ?? (typeof webCtx?.get === 'function' ? webCtx.get('webServer') : undefined))
       })
+      if (typeof offInject === 'function') disposers.push(offInject)
     } catch {
       /* no inject API: run collector-only */
     }
   }
-  return disposers
 }
 
 export function apply(ctx: any): (() => void) | undefined {
   const disposers: Array<() => void> = []
+  let disposed = false
+  const disposeAll = (): void => {
+    disposed = true
+    for (const dispose of disposers.splice(0)) {
+      try {
+        dispose()
+      } catch {
+        /* ignore */
+      }
+    }
+  }
   try {
     const store = new UsageStore({ file: resolveRecordsPath() })
     store.load()
@@ -106,25 +124,11 @@ export function apply(ctx: any): (() => void) | undefined {
       startedAt: collector.startedAt,
       transport: transportStats,
     }))
-    for (const dispose of registerRoutes(ctx, handler)) disposers.push(dispose)
+    registerRoutes(ctx, handler, disposers, () => disposed)
 
-    return () => {
-      for (const dispose of disposers.splice(0)) {
-        try {
-          dispose()
-        } catch {
-          /* ignore */
-        }
-      }
-    }
+    return disposeAll
   } catch (error) {
-    for (const dispose of disposers.splice(0)) {
-      try {
-        dispose()
-      } catch {
-        /* ignore */
-      }
-    }
+    disposeAll()
     const message = error instanceof Error ? error.message : String(error)
     warn(ctx, `usage-popup host collector disabled: ${message}`)
     return undefined

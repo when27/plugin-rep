@@ -38,13 +38,142 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import { createElement, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import {
+  createElement,
+  Fragment,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
 import type {
   ChangeEvent,
   CSSProperties,
   PointerEvent as ReactPointerEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
+import type {
+  HudPosition,
+  LedgerEntry,
+  ModelClass,
+  ModelId,
+  Tier,
+  Timeframe,
+  TokenUsage,
+} from './client/types'
+import {
+  classifyModelText,
+  hashText,
+  isRecord,
+  makeEntryId,
+  nonnegativeCount,
+  USD_CNY,
+} from './client/shared'
+import {
+  launcherRegistry,
+  registerLauncherTool,
+} from './client/launcher-bridge'
+import {
+  billedOutputTokens,
+  cacheSavingsRmb,
+  CONTEXT_BLOAT_TOKENS,
+  DAY_MS,
+  entryCostRmb,
+  formatClockCountdown,
+  inclusiveDays,
+  isPeakUtc,
+  isZeroUsage,
+  localDateKey,
+  MODEL_COLORS,
+  MODEL_LABELS,
+  nextRateSwitch,
+  parseLocalDate,
+  peakTier,
+  round4,
+  startOfLocalDay,
+  startOfLocalMonth,
+  startOfLocalWeek,
+  startOfNextLocalDay,
+  usageCostRmb,
+} from './client/pricing'
+import { parseDashboardExport as parseDashboardExportRaw } from './client/import'
+import {
+  balanceActionStyle,
+  balanceInputStyle,
+  balanceMetaStyle,
+  balanceSectionStyle,
+  barFillStyle,
+  barTrackStyle,
+  bodyStyle,
+  brandRowStyle,
+  brandTitleStyle,
+  cardRowStyle,
+  closeInlineStyle,
+  customRangeStyle,
+  dateInputStyle,
+  emptyBannerStyle,
+  emptyHintStyle,
+  errorTextStyle,
+  footActionsStyle,
+  footButtonStyle,
+  footRowStyle,
+  footStatsStyle,
+  handleStyle,
+  headerActionsStyle,
+  heroBlockStyle,
+  heroSubStyle,
+  heroValueStyle,
+  HUD_WIDTH,
+  HUD_Z_INDEX,
+  hudStyle,
+  iconButtonStyle,
+  keyActionsStyle,
+  keyInputStyle,
+  metricBoxStyle,
+  metricLabelStyle,
+  metricSubStyle,
+  metricValueStyle,
+  metricsGridStyle,
+  miniButtonStyle,
+  minimizedButtonStyle,
+  modelRowStyle,
+  mutedTextStyle,
+  pillStyle,
+  saverBlockStyle,
+  saverFieldStyle,
+  saverFootnoteStyle,
+  saverInputStyle,
+  saverLeadStyle,
+  saverListStyle,
+  saverRowMetaStyle,
+  saverRowStyle,
+  saverRowTitleStyle,
+  saverRuleBadgeStyle,
+  saverToggleStyle,
+  sectionHeaderStyle,
+  sectionStyle,
+  sectionTitleStyle,
+  segmentButtonStyle,
+  segmentGroupStyle,
+  seriesBadgeStyle,
+  sessionHeaderStyle,
+  stopInputStyle,
+  stopLabelStyle,
+  subSectionStyle,
+  textLinkStyle,
+  tierPillStyle,
+  timeframeGroupStyle,
+  toggleRowStyle,
+  VIEWPORT_MARGIN,
+} from './client/styles'
+
+export function parseDashboardExport(text: string, filename: string) {
+  return parseDashboardExportRaw(text, filename, normalizeEntry)
+}
+
+export { billedOutputTokens, entryCostRmb, launcherRegistry, usageCostRmb }
 
 export const name = 'usage-popup'
 
@@ -54,99 +183,6 @@ export const name = 'usage-popup'
 // and the web-boot audit reports `usage-popup: failed`.
 export const inject = ['slots', 'sessions']
 
-// ---------------------------------------------------------------------------
-// plugin-launcher registration bridge.
-//
-// The launcher is a sibling client bundle, not an import: both halves pin the
-// same versioned global registry. Whichever bundle the client module loader
-// evaluates first creates it; the other adopts it, so registration is
-// order-independent. Keep this contract byte-compatible with
-// `plugins/plugin-launcher/src/index.tsx`.
-// ---------------------------------------------------------------------------
-
-const LAUNCHER_REGISTRY_KEY = '__DSH_PLUGIN_LAUNCHER_V1__'
-
-type LauncherTool = {
-  id: string
-  label: string
-  description?: string
-  icon?: unknown
-  badge?: string
-  order?: number
-  onOpen: () => void
-}
-
-function launcherRegistry(host: any = typeof window === 'undefined' ? {} : window): any {
-  const existing = host[LAUNCHER_REGISTRY_KEY]
-  if (
-    existing !== null &&
-    typeof existing === 'object' &&
-    existing.version === 1 &&
-    typeof existing.register === 'function' &&
-    typeof existing.getSnapshot === 'function' &&
-    typeof existing.subscribe === 'function'
-  ) {
-    return existing
-  }
-  const tools = new Map<string, LauncherTool>()
-  const listeners = new Set<() => void>()
-  let snapshot: LauncherTool[] = []
-  const emit = (): void => {
-    snapshot = Array.from(tools.values()).sort((left, right) => {
-      const order = (left.order ?? 0) - (right.order ?? 0)
-      return order !== 0 ? order : left.label.localeCompare(right.label)
-    })
-    for (const listener of Array.from(listeners)) {
-      try {
-        listener()
-      } catch {
-        /* a broken subscriber must not break registration */
-      }
-    }
-  }
-  const registry = {
-    version: 1,
-    register(tool: LauncherTool) {
-      tools.set(tool.id, tool)
-      emit()
-      return () => {
-        if (tools.get(tool.id) !== tool) return
-        tools.delete(tool.id)
-        emit()
-      }
-    },
-    getSnapshot: () => snapshot,
-    subscribe(listener: () => void) {
-      listeners.add(listener)
-      return () => {
-        listeners.delete(listener)
-      }
-    },
-    get: (id: string) => tools.get(id) ?? null,
-    select(id: string) {
-      const tool = tools.get(id)
-      if (tool === undefined) return false
-      tool.onOpen()
-      return true
-    },
-  }
-  try {
-    Object.defineProperty(host, LAUNCHER_REGISTRY_KEY, {
-      value: registry,
-      configurable: true,
-      enumerable: false,
-    })
-  } catch {
-    host[LAUNCHER_REGISTRY_KEY] = registry
-  }
-  return registry
-}
-
-/** Register this plugin's tool, returning the unregister disposer. */
-function registerLauncherTool(tool: LauncherTool): () => void {
-  return launcherRegistry().register(tool)
-}
-
 /** Run a registration on the Cordis effect scope when the client provides one. */
 function effectOnce(ctx: Context, callback: () => () => void, label: string): void {
   const effect = (ctx as any).effect
@@ -154,40 +190,11 @@ function effectOnce(ctx: Context, callback: () => () => void, label: string): vo
   else callback()
 }
 
-
-// ---------------------------------------------------------------------------
-// The live usage shape. The canonical exported type is `TokenUsageProjection`
-// from the session projections package; inline it here so the plugin has no
-// extra import to guess at. All four fields are token counts.
-// ---------------------------------------------------------------------------
-interface TokenUsage {
-  uncachedInputTokens: number
-  outputTokens: number
-  cacheReadTokens: number
-  cacheWriteTokens: number
-  reasoningTokens?: number
-}
-
-/**
- * DeepSeek's `outputTokens` normally already includes reasoning tokens. If a
- * source reports only reasoning, bill that; if it reports both, never add them
- * together (the larger number is the one already counted).
- */
-export function billedOutputTokens(usage: {
-  outputTokens?: number
-  reasoningTokens?: number
-}): number {
-  const output = typeof usage.outputTokens === 'number' ? usage.outputTokens : 0
-  const reasoning = typeof usage.reasoningTokens === 'number' ? usage.reasoningTokens : 0
-  return Math.max(output, reasoning)
-}
-
 /** The host collector lives in the same plugin package and owns this route. */
 const HOST_USAGE_ENDPOINT = '/usage-popup/api/usage'
 const HOST_CURSOR_KEY = 'usage-popup.host-cursor.v1'
 const HOST_REFRESH_MS = 10_000
 const HOST_FETCH_TIMEOUT_MS = 8_000
-const USD_CNY = 7.2
 
 /**
  * Host-collector probe state. `pending` (mount, before the first poll settles)
@@ -218,13 +225,7 @@ export function hostCursorWasReset(
   return resetFlag === true || payloadCursor < storedCursor
 }
 
-// The host context is needed by the client to resolve session origins (subagent
-// vs main) for host-collected records. Never assume the optional `sessions`
-// service exists; all reads are guarded.
-let pluginContext: Context | null = null
-
 export function apply(ctx: Context) {
-  pluginContext = ctx
   const controller = createLedgerController(ctx)
 
   // Frame-wide floating panel. `shell.overlay` is root-scoped and sits above
@@ -328,13 +329,7 @@ function createLedgerController(ctx: Context): LedgerController {
 
 /** Subscribe a component to the shared open state. */
 function useLedgerOpen(controller: LedgerController): boolean {
-  const [open, setOpenState] = useState(() => controller.getOpen())
-  useEffect(() => {
-    const sync = (): void => setOpenState(controller.getOpen())
-    sync()
-    return controller.subscribe(sync)
-  }, [controller])
-  return open
+  return useSyncExternalStore(controller.subscribe, controller.getOpen, controller.getOpen)
 }
 
 function LedgerGlyph({ size = 15 }: { size?: number }) {
@@ -368,10 +363,6 @@ function LedgerOverlay(props: PropsRuntime<'shell.overlay'> & { controller: Ledg
 // HUD geometry, persistence keys, and display helpers.
 // ---------------------------------------------------------------------------
 
-const HUD_WIDTH = 424
-const VIEWPORT_MARGIN = 8
-const HUD_Z_INDEX = 2_147_483_000
-const DAY_MS = 86_400_000
 const WINDOWS_TITLEBAR_FALLBACK = 40
 
 /**
@@ -424,21 +415,6 @@ const MAX_BALANCE_POINTS = 2_880 // 10 days at one sample every 5 minutes
 const LEDGER_EVENT = 'usage-popup:ledger-changed'
 const LEDGER_CHANNEL = 'usage-popup.ledger.v1'
 
-type ModelId = 'flash' | 'pro'
-/**
- * `search` is reserved for server-tool-search charges recorded by the host.
- * `unattributed` carries costs that cannot be priced from tokens (reconciliation
- * rows, dashboard imports and provider routes with no local price card).
- */
-type ModelClass = ModelId | 'search' | 'unattributed'
-type Tier = 'off-peak' | 'peak'
-type Timeframe = 'session' | 'day' | 'week' | 'month' | 'custom'
-
-interface HudPosition {
-  x: number
-  y: number
-}
-
 interface DragState {
   pointerId: number
   startClientX: number
@@ -447,44 +423,6 @@ interface DragState {
   startY: number
   width: number
   height: number
-}
-
-/**
- * One immutable row in the universal ledger. `at` and `date` are captured when
- * the delta arrives. `costRmb` is persisted for export/back-compat, while the
- * UI re-derives the same value from tokens + tier via the rate cards below so
- * the by-model breakdown always sums exactly to the headline cost.
- */
-interface LedgerEntry {
-  id: string
-  sessionId: string
-  sessionTitle: string
-  date: string
-  model: ModelClass
-  tier: Tier
-  usage: TokenUsage
-  costRmb: number
-  at: number
-  reasoningTokens?: number
-  sessionType?:
-    | 'main'
-    | 'subagent'
-    | 'background'
-    | 'compaction'
-    | 'reconcile'
-    | 'import'
-    | 'unknown'
-  source?: 'projection' | 'host' | 'host-tool' | 'reconcile' | 'import'
-  hostId?: string
-  calls?: number
-  costUsd?: number
-  importKey?: string
-  /**
-   * `false` means the row's `costRmb` is the authoritative recorded cost (for
-   * example a non-DeepSeek provider route with no local price card). Pricing it
-   * from tokens would invent money we never measured.
-   */
-  costKnown?: boolean
 }
 
 interface SessionAnchor {
@@ -592,76 +530,6 @@ function formatAgo(ms: number): string {
 }
 
 // ---------------------------------------------------------------------------
-// RMB pricing. DeepSeek list prices in Yuan per 1M tokens. The rate card is
-// explicit per tier so uncached input, cache reads, cache writes and output can
-// each carry their own peak/off-peak price. Peak windows are Mon–Fri
-// 01:00–04:00 and 06:00–10:00 UTC; everything else (including all weekend
-// traffic) is off-peak. Cache writes are billed at the uncached-input rate.
-// ---------------------------------------------------------------------------
-
-interface RateCard {
-  uncachedInput: number
-  cacheRead: number
-  cacheWrite: number
-  output: number
-}
-
-const RATE_CARDS: Record<ModelClass, { peak: RateCard; offPeak: RateCard }> = {
-  flash: {
-    offPeak: { uncachedInput: 1.0, cacheRead: 0.02, cacheWrite: 1.0, output: 4.0 },
-    peak: { uncachedInput: 2.0, cacheRead: 0.04, cacheWrite: 2.0, output: 8.0 },
-  },
-  pro: {
-    offPeak: { uncachedInput: 4.5, cacheRead: 0.15, cacheWrite: 4.5, output: 13.5 },
-    peak: { uncachedInput: 9.0, cacheRead: 0.3, cacheWrite: 9.0, output: 27.0 },
-  },
-  // Server-tool-search is not a token meter in this plugin. Its cost is taken
-  // from the recorded entry instead of being invented from a token rate.
-  search: {
-    offPeak: { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
-    peak: { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
-  },
-  // Costs that cannot be token-priced (reconciliation, imports, non-DeepSeek
-  // routes). The recorded costRmb is the only source of truth for these rows.
-  unattributed: {
-    offPeak: { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
-    peak: { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
-  },
-}
-
-const CONTEXT_BLOAT_TOKENS = 1_500_000
-
-const MODEL_LABELS: Record<ModelClass, string> = {
-  flash: 'deepseek-flash',
-  pro: 'deepseek-v4-pro',
-  search: 'server-tool-search',
-  unattributed: 'Unattributed',
-}
-
-const MODEL_COLORS: Record<ModelClass, string> = {
-  flash: '#3fb950',
-  pro: '#58a6ff',
-  search: '#d29922',
-  unattributed: '#8b949e',
-}
-
-// ---------------------------------------------------------------------------
-// Routed-model registry. The tier router records one row per actual
-// provider/model that answered (DeepSeek, Gemini, GLM, ...). Pricing cards
-// exist only for DeepSeek; every other route is shown as local token counts
-// and is deliberately NOT synced against any provider billing API.
-// ---------------------------------------------------------------------------
-const ROUTER_USAGE_ENDPOINT = '/tier-router/api/usage'
-const ROUTER_USAGE_REFRESH_MS = 5_000
-const SAVE_TOKEN_DASHBOARD_ENDPOINT = '/save-token/api/dashboard'
-const SAVE_TOKEN_TOGGLE_ENDPOINT = '/save-token/api/set-enabled'
-const SAVER_REFRESH_MS = 4_000
-
-interface RoutedModelMeta {
-  label: string
-  color: string
-  pricing?: ModelId
-}
 
 const ROUTED_MODEL_META: Record<string, RoutedModelMeta> = {
   'deepseek-account/deepseek-flash': { label: 'deepseek-flash', color: MODEL_COLORS.flash, pricing: 'flash' },
@@ -678,14 +546,6 @@ const ROUTED_MODEL_META: Record<string, RoutedModelMeta> = {
 
 const ROUTED_FALLBACK_COLORS = ['#58a6ff', '#bc8cff', '#ff7b72', '#56d4dd', '#f0883e', '#7ee787']
 
-function hashText(value: string): number {
-  let hash = 0
-  for (let index = 0; index < value.length; index += 1) {
-    hash = (hash * 31 + value.charCodeAt(index)) >>> 0
-  }
-  return hash
-}
-
 function routedModelMeta(provider: string, model: string): RoutedModelMeta {
   const key = `${provider}/${model}`
   const registered = ROUTED_MODEL_META[key]
@@ -695,10 +555,6 @@ function routedModelMeta(provider: string, model: string): RoutedModelMeta {
     label: model === '' ? providerLabel : `${providerLabel} · ${model}`,
     color: ROUTED_FALLBACK_COLORS[hashText(key) % ROUTED_FALLBACK_COLORS.length],
   }
-}
-
-function nonnegativeCount(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0
 }
 
 function normalizeRoutedBuckets(value: unknown): RoutedUsageBuckets | null {
@@ -905,151 +761,6 @@ function formatBytes(value: number): string {
   return `${scaled >= 10 ? scaled.toFixed(0) : scaled.toFixed(1)} ${units[unit]}`
 }
 
-function rateCard(model: ModelClass, peak: boolean): RateCard {
-  const cards = RATE_CARDS[model]
-  return peak ? cards.peak : cards.offPeak
-}
-
-function isPeakUtc(date: Date): boolean {
-  const day = date.getUTCDay() // 0 = Sunday … 6 = Saturday
-  if (day === 0 || day === 6) return false
-  const minutes = date.getUTCHours() * 60 + date.getUTCMinutes()
-  return (minutes >= 60 && minutes < 240) || (minutes >= 360 && minutes < 600)
-}
-
-function peakTier(peak: boolean): Tier {
-  return peak ? 'peak' : 'off-peak'
-}
-
-function round4(value: number): number {
-  return Math.round(value * 10_000) / 10_000
-}
-
-export function usageCostRmb(usage: TokenUsage, model: ModelClass, peak: boolean): number {
-  const card = rateCard(model, peak)
-  const weighted =
-    usage.uncachedInputTokens * card.uncachedInput +
-    usage.cacheReadTokens * card.cacheRead +
-    usage.cacheWriteTokens * card.cacheWrite +
-    billedOutputTokens(usage) * card.output
-  return weighted / 1_000_000
-}
-
-/**
- * The one true price of a ledger row, used by every total and by-model split.
- * Rows that carry an authoritative recorded cost (reconciliation, imports,
- * server tools, provider routes without a price card) must never be re-priced
- * from tokens; only genuinely token-priced rows use the rate card.
- */
-export function entryCostRmb(entry: LedgerEntry): number {
-  if (entry.model === 'unattributed') return Math.max(0, entry.costRmb)
-  if (entry.model === 'search') return Math.max(0, entry.costRmb)
-  if (entry.costKnown === false) return Math.max(0, entry.costRmb)
-  if (entry.source === 'reconcile' || entry.source === 'host-tool') {
-    return Math.max(0, entry.costRmb)
-  }
-  if (entry.source === 'import' && entry.costRmb > 0) return Math.max(0, entry.costRmb)
-  if (isZeroUsage(entry.usage) && entry.costRmb > 0) return Math.max(0, entry.costRmb)
-  return usageCostRmb(entry.usage, entry.model, entry.tier === 'peak')
-}
-
-function cacheSavingsRmb(usage: TokenUsage, model: ModelClass, peak: boolean): number {
-  const card = rateCard(model, peak)
-  const difference = Math.max(0, card.uncachedInput - card.cacheRead)
-  return (usage.cacheReadTokens * difference) / 1_000_000
-}
-
-// ---------------------------------------------------------------------------
-// Calendar helpers. Ledger dates are local calendar days (what a person means
-// by "today"), while the rate tier is always computed in UTC.
-// ---------------------------------------------------------------------------
-
-function pad2(value: number): string {
-  return String(value).padStart(2, '0')
-}
-
-function localDateKey(value: number | Date): string {
-  const date = typeof value === 'number' ? new Date(value) : value
-  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
-}
-
-function startOfLocalDay(value: number): number {
-  const date = new Date(value)
-  date.setHours(0, 0, 0, 0)
-  return date.getTime()
-}
-
-function startOfNextLocalDay(value: number): number {
-  const date = new Date(value)
-  date.setHours(0, 0, 0, 0)
-  date.setDate(date.getDate() + 1)
-  return date.getTime()
-}
-
-function startOfLocalWeek(value: number): number {
-  const date = new Date(value)
-  date.setHours(0, 0, 0, 0)
-  const offset = (date.getDay() + 6) % 7 // Monday = 0
-  date.setDate(date.getDate() - offset)
-  return date.getTime()
-}
-
-function startOfLocalMonth(value: number): number {
-  const date = new Date(value)
-  date.setHours(0, 0, 0, 0)
-  date.setDate(1)
-  return date.getTime()
-}
-
-function parseLocalDate(value: string): number | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
-  if (match === null) return null
-  const year = Number(match[1])
-  const month = Number(match[2])
-  const day = Number(match[3])
-  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) return null
-  const date = new Date(year, month - 1, day, 0, 0, 0, 0)
-  return Number.isFinite(date.getTime()) ? date.getTime() : null
-}
-
-function inclusiveDays(start: string, end: string): number {
-  const from = Date.parse(`${start}T00:00:00Z`)
-  const to = Date.parse(`${end}T00:00:00Z`)
-  if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) return 1
-  return Math.max(1, Math.round((to - from) / DAY_MS) + 1)
-}
-
-function formatClockCountdown(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return 'now'
-  const seconds = Math.ceil(ms / 1_000)
-  if (seconds < 60) return `${seconds}s`
-  const minutes = Math.ceil(seconds / 60)
-  if (minutes < 60) return `${minutes}m`
-  if (minutes < 1_440) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
-  return `${Math.floor(minutes / 1_440)}d ${Math.floor((minutes % 1_440) / 60)}h`
-}
-
-/**
- * Peak windows change only at fixed UTC hours. Checking those boundaries for
- * the next week is cheap and exact, including the long weekend off-peak run.
- */
-function nextRateSwitch(fromMs: number): { at: number; tier: Tier } {
-  const now = new Date(fromMs)
-  const current = isPeakUtc(now)
-  const base = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
-  const boundaries = [0, 1, 4, 6, 10]
-  for (let dayOffset = 0; dayOffset < 9; dayOffset += 1) {
-    const dayBase = base + dayOffset * DAY_MS
-    for (const hour of boundaries) {
-      const candidate = dayBase + hour * 3_600_000
-      if (candidate <= fromMs) continue
-      const candidatePeak = isPeakUtc(new Date(candidate))
-      if (candidatePeak !== current) return { at: candidate, tier: peakTier(candidatePeak) }
-    }
-  }
-  return { at: fromMs + DAY_MS, tier: peakTier(!current) }
-}
-
 // ---------------------------------------------------------------------------
 // Usage helpers.
 // ---------------------------------------------------------------------------
@@ -1116,9 +827,6 @@ function sumUsage(entries: readonly LedgerEntry[]): TokenUsage {
   return entries.reduce((total, entry) => addUsage(total, entry.usage), zeroUsage())
 }
 
-function makeEntryId(): string {
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
-}
 
 export function entryDedupKey(entry: LedgerEntry): string {
   return [
@@ -1133,10 +841,6 @@ export function entryDedupKey(entry: LedgerEntry): string {
     entry.usage.cacheWriteTokens,
     entry.usage.outputTokens,
   ].join('|')
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**
@@ -1482,9 +1186,15 @@ function readLedgerDatabase(): LedgerEntry[] {
   return mergeLedger([], collected)
 }
 
+const MAX_LEDGER_ENTRIES = 10_000
+
 function writeUniversalLedger(entries: readonly LedgerEntry[]): void {
   try {
-    window.localStorage.setItem(UNIVERSAL_LEDGER_KEY, JSON.stringify({ entries }))
+    const bounded =
+      entries.length > MAX_LEDGER_ENTRIES
+        ? [...entries].sort((a, b) => a.at - b.at).slice(-MAX_LEDGER_ENTRIES)
+        : entries
+    window.localStorage.setItem(UNIVERSAL_LEDGER_KEY, JSON.stringify({ entries: bounded }))
   } catch {
     // Storage pressure must never take down the HUD. The in-memory ledger keeps
     // working for the rest of the session.
@@ -1503,8 +1213,8 @@ interface HostSessionMeta {
   origin?: string | null
 }
 
-function readSessionIndex(): Record<string, HostSessionMeta> {
-  const ctx = pluginContext as unknown as { sessions?: { list?: unknown } } | null
+function readSessionIndex(ctxInput: Context | null = null): Record<string, HostSessionMeta> {
+  const ctx = ctxInput as unknown as { sessions?: { list?: unknown } } | null
   try {
     const list = ctx?.sessions?.list
     if (list === undefined || list === null) return {}
@@ -1572,10 +1282,6 @@ function hostSessionType(
   return 'unknown'
 }
 
-function hostCount(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0
-}
-
 /**
  * Pure mapper from the host's `UsageRecord` list to ledger rows. Exported so
  * the test suite can drive it without a running host.
@@ -1640,11 +1346,11 @@ export function entriesForHostRecords(
     if (record.kind !== 'llm') continue
     const rawUsage = isRecord(record.usage) ? record.usage : null
     if (rawUsage === null) continue
-    const inputTokens = hostCount(rawUsage.inputTokens)
-    const outputTokens = hostCount(rawUsage.outputTokens)
-    const reasoningTokens = hostCount(rawUsage.reasoningTokens)
-    const cacheReadTokens = hostCount(rawUsage.cacheReadTokens)
-    const cacheWriteTokens = hostCount(rawUsage.cacheWriteTokens)
+    const inputTokens = nonnegativeCount(rawUsage.inputTokens)
+    const outputTokens = nonnegativeCount(rawUsage.outputTokens)
+    const reasoningTokens = nonnegativeCount(rawUsage.reasoningTokens)
+    const cacheReadTokens = nonnegativeCount(rawUsage.cacheReadTokens)
+    const cacheWriteTokens = nonnegativeCount(rawUsage.cacheWriteTokens)
     if (
       inputTokens === 0 &&
       outputTokens === 0 &&
@@ -1912,312 +1618,6 @@ export function planReconciliation(input: ReconciliationInput): LedgerEntry | nu
   }
 }
 
-// ---------------------------------------------------------------------------
-// D1 — dashboard export import. Accepts JSON envelopes/rows and CSV/TSV with
-// the column aliases the DeepSeek dashboard (and older exports) emit.
-// ---------------------------------------------------------------------------
-
-const DASHBOARD_ALIASES: Record<string, readonly string[]> = {
-  date: ['date', 'day', 'timestamp', 'createdat', 'time'],
-  model: ['model', 'modelname'],
-  apiKey: ['apikey', 'apikeyname', 'keyname', 'key'],
-  input: ['input', 'inputtokens', 'prompttokens', 'uncachedinputtokens'],
-  output: ['output', 'outputtokens', 'completiontokens'],
-  cacheHit: ['cachehit', 'cachehittokens', 'cachereadtokens'],
-  cacheMiss: [
-    'cachemiss',
-    'cachemisstokens',
-    'promptcachemisstokens',
-    'uncachedinput',
-    'uncachedinputtokens',
-  ],
-  cacheWrite: ['cachewrite', 'cachecreationtokens'],
-  cost: ['cost', 'amount', 'totalcost', 'charge', 'spend'],
-  currency: ['currency'],
-  requests: ['requests', 'requestcount'],
-}
-
-function normalizeHeader(value: unknown): string {
-  return String(value ?? '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '')
-}
-
-function dashboardFieldForHeader(value: unknown): string | null {
-  const normalized = normalizeHeader(value)
-  if (normalized.length === 0) return null
-  for (const [field, aliases] of Object.entries(DASHBOARD_ALIASES)) {
-    if (aliases.includes(normalized)) return field
-  }
-  return null
-}
-
-function dashboardNumber(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = Number(value)
-    if (Number.isFinite(parsed) && parsed >= 0) return parsed
-  }
-  return null
-}
-
-export function parseDashboardDate(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return value < 1e11 ? Math.round(value * 1_000) : Math.round(value)
-  }
-  if (typeof value !== 'string') return null
-  const text = value.trim()
-  if (text.length === 0) return null
-  if (/^\d+$/.test(text)) {
-    const numeric = Number(text)
-    if (!Number.isFinite(numeric) || numeric <= 0) return null
-    return numeric < 1e11 ? numeric * 1_000 : numeric
-  }
-  const local = parseLocalDate(text)
-  if (local !== null) return local
-  const parsed = Date.parse(text)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
-}
-
-/** RFC4180-ish splitter: quoted fields, escaped quotes, CRLF, embedded delimiters. */
-function parseDelimitedRows(text: string, delimiter: string): string[][] {
-  const rows: string[][] = []
-  let row: string[] = []
-  let field = ''
-  let quoted = false
-  for (let index = 0; index < text.length; index += 1) {
-    const character = text[index]
-    if (quoted) {
-      if (character === '"') {
-        if (text[index + 1] === '"') {
-          field += '"'
-          index += 1
-        } else {
-          quoted = false
-        }
-      } else {
-        field += character
-      }
-      continue
-    }
-    if (character === '"') {
-      quoted = true
-    } else if (character === delimiter) {
-      row.push(field)
-      field = ''
-    } else if (character === '\n') {
-      row.push(field)
-      field = ''
-      rows.push(row)
-      row = []
-    } else if (character !== '\r') {
-      field += character
-    }
-  }
-  if (field.length > 0 || row.length > 0) {
-    row.push(field)
-    rows.push(row)
-  }
-  return rows.filter((candidate) => candidate.some((cell) => cell.trim() !== ''))
-}
-
-function pickDashboardField(
-  record: Record<string, unknown>,
-  field: string,
-): unknown {
-  const aliases = DASHBOARD_ALIASES[field] ?? []
-  for (const [key, value] of Object.entries(record)) {
-    if (aliases.includes(normalizeHeader(key))) return value
-  }
-  return undefined
-}
-
-function dashboardEntryFromFields(
-  picked: Record<string, unknown>,
-): LedgerEntry | null {
-  const at = parseDashboardDate(picked.date)
-  if (at === null) return null
-  const modelText = typeof picked.model === 'string' ? picked.model.trim() : ''
-  const cacheRead = dashboardNumber(picked.cacheHit)
-  // Exports may give the total prompt and the cache-hit count separately; in
-  // that case the uncached input is total - cacheHit. An explicit miss/uncached
-  // field is authoritative and must never be reduced again.
-  const explicitMiss =
-    picked.cacheMiss !== undefined ? dashboardNumber(picked.cacheMiss) : null
-  const totalPrompt = dashboardNumber(picked.input)
-  let input: number | null
-  if (explicitMiss !== null) input = explicitMiss
-  else if (totalPrompt !== null && cacheRead !== null && cacheRead > 0) {
-    input = Math.max(0, totalPrompt - cacheRead)
-  } else input = totalPrompt
-  const output = dashboardNumber(picked.output)
-  const cacheWrite = dashboardNumber(picked.cacheWrite)
-  const hasTokens =
-    input !== null || output !== null || cacheRead !== null || cacheWrite !== null
-  const costValue = dashboardNumber(picked.cost)
-  if (!hasTokens && costValue === null) return null
-  const currency = String(picked.currency ?? '').trim().toUpperCase()
-  const costRmb =
-    costValue === null
-      ? 0
-      : round4(Math.max(0, currency === 'USD' ? costValue * USD_CNY : costValue))
-  const usage: TokenUsage = {
-    uncachedInputTokens: input ?? 0,
-    outputTokens: output ?? 0,
-    cacheReadTokens: cacheRead ?? 0,
-    cacheWriteTokens: cacheWrite ?? 0,
-  }
-  const keyName =
-    typeof picked.apiKey === 'string' && picked.apiKey.trim().length > 0
-      ? picked.apiKey.trim()
-      : 'dashboard'
-  const sessionId = `import:${keyName}`
-  const model = classifyModelText(modelText) ?? 'flash'
-  const dateKey = localDateKey(at)
-  // A stable identity for dashboard rows: one (date, apiKey, model) row is the
-  // same logical row across re-imports, so a grown export replaces it instead of
-  // double counting. Without date/key/model identity, fall back to a rounded
-  // token+cost signature so identical replays still dedupe.
-  const hasStableIdentity = keyName !== 'dashboard' && modelText !== '' && dateKey !== ''
-  const importKey = `d${hashText(
-    hasStableIdentity
-      ? `${dateKey}|${keyName}|${modelText}`
-      : [
-          dateKey,
-          modelText,
-          Math.round(usage.uncachedInputTokens),
-          Math.round(usage.outputTokens),
-          Math.round(usage.cacheReadTokens),
-          Math.round(usage.cacheWriteTokens),
-          round4(costRmb),
-        ].join('|'),
-  )}`
-  return {
-    id: makeEntryId(),
-    sessionId,
-    sessionTitle: sessionId,
-    date: dateKey,
-    model,
-    tier: peakTier(isPeakUtc(new Date(at))),
-    usage,
-    costRmb,
-    at,
-    sessionType: 'import',
-    source: 'import',
-    calls: dashboardNumber(picked.requests) ?? 1,
-    importKey,
-  }
-}
-
-export interface DashboardImportResult {
-  entries: LedgerEntry[]
-  skipped: number
-  warnings: string[]
-}
-
-/**
- * Parse a DeepSeek dashboard export (CSV / TSV / JSON) or a previously exported
- * universal ledger. Never throws; unparseable rows are counted as `skipped`.
- */
-export function parseDashboardExport(text: string, filename: string): DashboardImportResult {
-  const warnings: string[] = []
-  const entries: LedgerEntry[] = []
-  let skipped = 0
-  const trimmed = text.replace(/^\uFEFF/, '').trim()
-  if (trimmed.length === 0) {
-    return { entries, skipped, warnings: ['The file was empty.'] }
-  }
-
-  const isJsonCandidate = trimmed.startsWith('[') || trimmed.startsWith('{')
-  if (isJsonCandidate) {
-    let parsed: unknown = null
-    let parsedOk = false
-    try {
-      parsed = JSON.parse(trimmed)
-      parsedOk = true
-    } catch (error) {
-      warnings.push(
-        `JSON parse failed${error instanceof Error ? `: ${error.message}` : ''}.`,
-      )
-    }
-    if (parsedOk) {
-      let list: unknown[] | null = null
-      if (Array.isArray(parsed)) list = parsed
-      else if (isRecord(parsed)) {
-        for (const key of ['entries', 'data', 'items', 'rows']) {
-          if (Array.isArray(parsed[key])) {
-            list = parsed[key] as unknown[]
-            break
-          }
-        }
-      }
-      if (list === null) {
-        return { entries, skipped, warnings: [...warnings, 'No entries/data/items/rows array found.'] }
-      }
-      for (const candidate of list) {
-        if (!isRecord(candidate)) {
-          skipped += 1
-          continue
-        }
-        const canonical =
-          typeof candidate.sessionId === 'string' ||
-          isRecord(candidate.usage) ||
-          typeof candidate.tier === 'string'
-        if (canonical) {
-          const entry = normalizeEntry(candidate, 'import:ledger')
-          if (entry === null) skipped += 1
-          else entries.push(entry)
-          continue
-        }
-        const picked: Record<string, unknown> = {}
-        for (const field of Object.keys(DASHBOARD_ALIASES)) {
-          const value = pickDashboardField(candidate, field)
-          if (value !== undefined) picked[field] = value
-        }
-        const entry = dashboardEntryFromFields(picked)
-        if (entry === null) skipped += 1
-        else entries.push(entry)
-      }
-      return { entries, skipped, warnings }
-    }
-  }
-
-  const looksTabSeparated =
-    /\.tsv$/i.test(filename) ||
-    (trimmed.split('\n')[0]?.split('\t').length ?? 0) >
-      (trimmed.split('\n')[0]?.split(',').length ?? 0)
-  const rows = parseDelimitedRows(trimmed, looksTabSeparated ? '\t' : ',')
-  if (rows.length < 1) {
-    return { entries, skipped, warnings: [...warnings, 'No rows found.'] }
-  }
-  const header = rows[0].map((cell) => dashboardFieldForHeader(cell))
-  const knownColumns = header.some((field) => field !== null)
-  if (!knownColumns) {
-    return {
-      entries,
-      skipped,
-      warnings: [...warnings, 'No recognized dashboard columns in the header row.'],
-    }
-  }
-  for (let index = 1; index < rows.length; index += 1) {
-    const cells = rows[index]
-    const picked: Record<string, unknown> = {}
-    for (let column = 0; column < header.length; column += 1) {
-      const field = header[column]
-      if (field === null) continue
-      const value = cells[column]
-      if (value !== undefined && value.trim() !== '') picked[field] = value
-    }
-    const entry = dashboardEntryFromFields(picked)
-    if (entry === null) skipped += 1
-    else entries.push(entry)
-  }
-  if (entries.length === 0 && skipped === 0) {
-    warnings.push('The file had a header but no data rows.')
-  }
-  return { entries, skipped, warnings }
-}
-
 function encodeApiKey(value: string): string {
   try {
     return `b64:${window.btoa(value)}`
@@ -2284,15 +1684,6 @@ function notifyLedgerChanged(): void {
 // a DOM fallback still works when the projection is absent.
 // ---------------------------------------------------------------------------
 
-function classifyModelText(raw: string | null | undefined): ModelId | null {
-  if (typeof raw !== 'string' || raw.length === 0) return null
-  const text = raw.toLowerCase()
-  if (/(^|[^a-z0-9])flash([^a-z0-9]|$)/.test(text)) return 'flash'
-  if (/(^|[^a-z0-9])pro([^a-z0-9]|$)/.test(text)) return 'pro'
-  if (/reasoner|reasoning|\br1\b|thinking|deepseek-r/.test(text)) return 'pro'
-  if (/deepseek-chat|\bchat\b|v3|v4|exp|fast|turbo|lite|mini|air/.test(text)) return 'flash'
-  return null
-}
 
 function modelIdFromSelection(value: unknown): ModelId | null {
   if (typeof value === 'string') return classifyModelText(value)
@@ -2394,29 +1785,6 @@ function modelFromDom(): ModelId | null {
 // or even a session id on every host, so read optional runtime fields first and
 // fall back to the active sidebar row or the page heading.
 // ---------------------------------------------------------------------------
-
-function runtimeSessionTitle(props: Record<string, unknown>): string | null {
-  for (const key of [
-    'sessionTitle',
-    'session_title',
-    'conversationTitle',
-    'conversation_title',
-    'title',
-    'label',
-  ]) {
-    const title = cleanTitle(props[key])
-    if (title !== null) return title
-  }
-  for (const key of ['session', 'conversation', 'sessionMeta', 'meta']) {
-    const nested = props[key]
-    if (!isRecord(nested)) continue
-    for (const titleKey of ['title', 'name', 'label', 'displayName', 'summary']) {
-      const title = cleanTitle(nested[titleKey])
-      if (title !== null) return title
-    }
-  }
-  return null
-}
 
 function activeSessionIdFromDom(): string | null {
   if (typeof document === 'undefined') return null
@@ -2633,760 +2001,6 @@ function CollapseGlyph({ collapsed }: { collapsed: boolean }) {
       )}
     </svg>
   )
-}
-
-// ---------------------------------------------------------------------------
-// Styles. Only theme tokens (with literal fallbacks) are used, so light/dark
-// switching follows the host automatically.
-// ---------------------------------------------------------------------------
-
-const hudStyle = (
-  position: HudPosition,
-  minimized: boolean,
-  dragging: boolean,
-  topInset: number,
-): CSSProperties => ({
-  position: 'fixed',
-  left: position.x,
-  top: position.y,
-  zIndex: HUD_Z_INDEX,
-  width: minimized ? undefined : HUD_WIDTH,
-  maxWidth: 'calc(100vw - 16px)',
-  boxSizing: 'border-box',
-  maxHeight: `calc(100vh - ${topInset + VIEWPORT_MARGIN}px)`,
-  overflowX: 'hidden',
-  overflowY: 'auto',
-  textAlign: 'left',
-  border: '1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.35))',
-  borderRadius: 12,
-  background: 'var(--dsw-alias-bg-overlay, Canvas)',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  boxShadow: '0 12px 32px rgba(0, 0, 0, 0.35)',
-  fontSize: 12,
-  lineHeight: '18px',
-  userSelect: dragging ? 'none' : 'auto',
-  pointerEvents: 'auto',
-  // Even if the card ends up over the host's Windows caption band, opt this
-  // subtree out of window dragging so its own controls keep receiving input.
-  WebkitAppRegion: 'no-drag',
-})
-
-const handleStyle = (minimized: boolean, dragging: boolean): CSSProperties => ({
-  display: 'flex',
-  alignItems: 'center',
-  gap: 8,
-  padding: '8px 10px',
-  cursor: dragging ? 'grabbing' : 'grab',
-  touchAction: 'none',
-  borderBottom: minimized ? 0 : '1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25))',
-})
-
-const gripStyle: CSSProperties = {
-  display: 'inline-flex',
-  flex: '0 0 auto',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  opacity: 0.55,
-}
-
-const titleStyle: CSSProperties = {
-  minWidth: 0,
-  overflow: 'hidden',
-  textOverflow: 'ellipsis',
-  whiteSpace: 'nowrap',
-  fontWeight: 600,
-  color: 'var(--dsw-alias-label-primary, CanvasText)',
-}
-
-const headerTotalStyle: CSSProperties = {
-  marginLeft: 'auto',
-  flex: '0 0 auto',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontVariantNumeric: 'tabular-nums',
-}
-
-/** Runaway-context alert: bold amber, never a quiet tint. */
-const bloatTextStyle: CSSProperties = {
-  color: 'var(--dsw-alias-state-warning-primary, #d29922)',
-  background: 'rgba(210, 153, 34, 0.14)',
-  border: '1px solid rgba(210, 153, 34, 0.42)',
-  borderRadius: 5,
-  padding: '1px 5px',
-  fontWeight: 700,
-}
-
-const pillTextStyle: CSSProperties = {
-  flex: '0 1 auto',
-  minWidth: 0,
-  overflow: 'hidden',
-  textOverflow: 'ellipsis',
-  whiteSpace: 'nowrap',
-  fontWeight: 600,
-  color: 'var(--dsw-alias-label-primary, CanvasText)',
-  fontVariantNumeric: 'tabular-nums',
-}
-
-const pillStatsStyle: CSSProperties = {
-  flex: '0 0 auto',
-  paddingLeft: 7,
-  borderLeft: '1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25))',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontSize: 10,
-  lineHeight: '15px',
-  opacity: 0.7,
-  fontVariantNumeric: 'tabular-nums',
-  whiteSpace: 'nowrap',
-}
-
-const iconButtonStyle: CSSProperties = {
-  display: 'inline-flex',
-  alignItems: 'center',
-  justifyContent: 'center',
-  flex: '0 0 auto',
-  width: 22,
-  height: 22,
-  marginLeft: 2,
-  padding: 0,
-  border: 0,
-  borderRadius: 5,
-  background: 'transparent',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  cursor: 'pointer',
-}
-
-const bodyStyle: CSSProperties = {
-  padding: '10px 12px 12px',
-}
-
-const totalRowStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'baseline',
-  gap: 6,
-  marginBottom: 8,
-}
-
-const totalNumberStyle: CSSProperties = {
-  fontSize: 20,
-  fontWeight: 650,
-  lineHeight: '24px',
-  color: 'var(--dsw-alias-label-primary, CanvasText)',
-  fontVariantNumeric: 'tabular-nums',
-}
-
-const totalUnitStyle: CSSProperties = {
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  opacity: 0.72,
-}
-
-const cacheHitStyle: CSSProperties = {
-  display: 'flex',
-  justifyContent: 'space-between',
-  gap: 12,
-  padding: '6px 8px',
-  marginBottom: 10,
-  borderRadius: 6,
-  background: 'var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.12))',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-}
-
-const cacheHitValueStyle: CSSProperties = {
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontVariantNumeric: 'tabular-nums',
-}
-
-const detailsStyle: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: 'minmax(96px, auto) minmax(0, 1fr)',
-  gap: '4px 12px',
-  margin: 0,
-}
-
-const labelStyle: CSSProperties = {
-  minWidth: 0,
-  margin: 0,
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  opacity: 0.78,
-}
-
-const valueStyle: CSSProperties = {
-  minWidth: 0,
-  margin: 0,
-  textAlign: 'right',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontVariantNumeric: 'tabular-nums',
-}
-
-const hintStyle: CSSProperties = {
-  margin: '8px 0 0',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  opacity: 0.72,
-}
-
-// Two side-by-side columns inside the one draggable card: token breakdown on
-// the left, RMB cost & burn-rate telemetry on the right.
-const hudColumnsStyle: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)',
-  alignItems: 'start',
-}
-
-const leftColumnStyle: CSSProperties = {
-  minWidth: 0,
-  paddingRight: 12,
-}
-
-const rightColumnStyle: CSSProperties = {
-  minWidth: 0,
-  paddingLeft: 12,
-  borderLeft: '1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25))',
-}
-
-const segmentGroupStyle: CSSProperties = {
-  display: 'flex',
-  gap: 2,
-  padding: 2,
-  borderRadius: 6,
-  background: 'var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.12))',
-}
-
-const timeframeGroupStyle: CSSProperties = {
-  ...segmentGroupStyle,
-  marginBottom: 8,
-}
-
-/** Inverted chip reads correctly in both light and dark themes. */
-const segmentButtonStyle = (active: boolean): CSSProperties => ({
-  flex: '1 1 0',
-  minWidth: 0,
-  padding: '2px 0',
-  border: 0,
-  borderRadius: 4,
-  background: active ? 'var(--dsw-alias-label-primary, CanvasText)' : 'transparent',
-  color: active ? 'var(--dsw-alias-bg-overlay, Canvas)' : 'var(--dsw-alias-label-secondary, CanvasText)',
-  font: 'inherit',
-  fontSize: 11,
-  lineHeight: '16px',
-  fontWeight: active ? 600 : 500,
-  fontVariantNumeric: 'tabular-nums',
-  whiteSpace: 'nowrap',
-  cursor: 'pointer',
-  opacity: active ? 1 : 0.78,
-})
-
-const timeframeButtonStyle = (active: boolean): CSSProperties => ({
-  ...segmentButtonStyle(active),
-  fontSize: 10,
-  letterSpacing: -0.1,
-})
-
-/**
- * Explicit scope badge. Day / Week / Month / Custom always print "All chats" so
- * a global total can never be mistaken for the open conversation's total.
- */
-const scopeRowStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  gap: 6,
-  margin: '-2px 0 8px',
-}
-
-const scopeBadgeStyle = (global: boolean): CSSProperties => ({
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 4,
-  padding: '0 6px',
-  borderRadius: 999,
-  background: global ? 'rgba(63, 185, 80, 0.14)' : 'var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.12))',
-  color: global
-    ? 'var(--dsw-alias-state-success-primary, #3fb950)'
-    : 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontSize: 9,
-  lineHeight: '15px',
-  fontWeight: 650,
-  whiteSpace: 'nowrap',
-})
-
-const tierRowStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  flexWrap: 'wrap',
-  gap: 6,
-  marginBottom: 6,
-}
-
-const tierBadgeStyle = (peak: boolean): CSSProperties => ({
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 4,
-  padding: '1px 7px',
-  borderRadius: 999,
-  background: 'var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.12))',
-  color: peak
-    ? 'var(--dsw-alias-state-warning-primary, #d29922)'
-    : 'var(--dsw-alias-state-success-primary, #3fb950)',
-  fontSize: 11,
-  lineHeight: '16px',
-  fontWeight: 600,
-  whiteSpace: 'nowrap',
-})
-
-const tierDotStyle: CSSProperties = {
-  width: 5,
-  height: 5,
-  flex: '0 0 auto',
-  borderRadius: 999,
-  background: 'currentColor',
-}
-
-const countdownStyle: CSSProperties = {
-  minWidth: 0,
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontSize: 10,
-  lineHeight: '15px',
-  opacity: 0.68,
-  fontVariantNumeric: 'tabular-nums',
-  whiteSpace: 'nowrap',
-}
-
-const liveBadgeRowStyle: CSSProperties = {
-  display: 'flex',
-  marginBottom: 8,
-}
-
-/** Small live / mixed badge under the session total. */
-const liveBadgeStyle = (mixed: boolean): CSSProperties => ({
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 5,
-  minWidth: 0,
-  maxWidth: '100%',
-  padding: '1px 7px',
-  borderRadius: 999,
-  background: 'var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.12))',
-  color: mixed
-    ? 'var(--dsw-alias-state-warning-primary, #d29922)'
-    : 'var(--dsw-alias-state-success-primary, #3fb950)',
-  fontSize: 11,
-  lineHeight: '16px',
-  fontWeight: 600,
-  whiteSpace: 'nowrap',
-  overflow: 'hidden',
-  textOverflow: 'ellipsis',
-})
-
-const metricRowStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'baseline',
-  justifyContent: 'space-between',
-  gap: 8,
-  marginTop: 6,
-}
-
-const metricLabelStyle: CSSProperties = {
-  minWidth: 0,
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontSize: 11,
-  lineHeight: '16px',
-  opacity: 0.78,
-  whiteSpace: 'nowrap',
-}
-
-const metricValueStyle: CSSProperties = {
-  minWidth: 0,
-  textAlign: 'right',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontSize: 11,
-  lineHeight: '16px',
-  fontVariantNumeric: 'tabular-nums',
-  whiteSpace: 'nowrap',
-}
-
-const savingsValueStyle: CSSProperties = {
-  ...metricValueStyle,
-  color: 'var(--dsw-alias-state-success-primary, #3fb950)',
-}
-
-const gaugeTrackStyle: CSSProperties = {
-  height: 5,
-  marginTop: 5,
-  borderRadius: 999,
-  overflow: 'hidden',
-  background: 'var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.12))',
-}
-
-const gaugeFillStyle = (ratio: number | null): CSSProperties => {
-  const filled = ratio === null ? 0 : Math.min(1, Math.max(0, ratio))
-  // Green under 80% of the daily target, amber from 80%, red at/over 100%.
-  const color =
-    ratio === null
-      ? 'var(--dsw-alias-state-idle-primary, GrayText)'
-      : ratio >= 1
-        ? 'var(--dsw-alias-state-danger-primary, #f85149)'
-        : ratio >= 0.8
-          ? 'var(--dsw-alias-state-warning-primary, #d29922)'
-          : 'var(--dsw-alias-state-success-primary, #3fb950)'
-  return {
-    width: `${filled * 100}%`,
-    height: '100%',
-    borderRadius: 999,
-    background: color,
-    transition: 'width 160ms ease, background 160ms ease',
-  }
-}
-
-const sectionStyle: CSSProperties = {
-  marginTop: 10,
-  padding: '8px 9px',
-  borderRadius: 8,
-  border: '1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22))',
-  background: 'var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.07))',
-}
-
-const sectionTitleRowStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  gap: 6,
-  minHeight: 20,
-}
-
-const sectionTitleStyle: CSSProperties = {
-  minWidth: 0,
-  color: 'var(--dsw-alias-label-primary, CanvasText)',
-  fontSize: 11,
-  lineHeight: '16px',
-  fontWeight: 650,
-  whiteSpace: 'nowrap',
-}
-
-const sectionValueStyle: CSSProperties = {
-  marginLeft: 'auto',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontSize: 11,
-  lineHeight: '16px',
-  fontVariantNumeric: 'tabular-nums',
-  whiteSpace: 'nowrap',
-}
-
-const modelBarStyle: CSSProperties = {
-  display: 'flex',
-  gap: 1,
-  height: 6,
-  marginTop: 7,
-  borderRadius: 999,
-  overflow: 'hidden',
-  background: 'var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.12))',
-}
-
-const modelSegmentStyle = (color: string, share: number): CSSProperties => {
-  const clamped = Math.max(0, Math.min(1, share))
-  return {
-    width: `${clamped * 100}%`,
-    minWidth: clamped > 0 ? 2 : 0,
-    height: '100%',
-    background: color,
-    opacity: 0.85,
-    transition: 'width 160ms ease',
-  }
-}
-
-const modelRowStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  gap: 6,
-  marginTop: 4,
-  fontSize: 10,
-  lineHeight: '14px',
-}
-
-const modelDotStyle = (color: string): CSSProperties => ({
-  width: 6,
-  height: 6,
-  flex: '0 0 auto',
-  borderRadius: 2,
-  background: color,
-})
-
-const modelNameStyle: CSSProperties = {
-  flex: '1 1 auto',
-  minWidth: 0,
-  overflow: 'hidden',
-  textOverflow: 'ellipsis',
-  whiteSpace: 'nowrap',
-  color: 'var(--dsw-alias-label-primary, CanvasText)',
-}
-
-const modelTokensStyle: CSSProperties = {
-  flex: '0 0 auto',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  opacity: 0.68,
-  fontVariantNumeric: 'tabular-nums',
-  whiteSpace: 'nowrap',
-}
-
-const modelCostStyle: CSSProperties = {
-  flex: '0 0 auto',
-  minWidth: 58,
-  textAlign: 'right',
-  color: 'var(--dsw-alias-label-primary, CanvasText)',
-  fontWeight: 600,
-  fontVariantNumeric: 'tabular-nums',
-  whiteSpace: 'nowrap',
-}
-
-const modelShareStyle: CSSProperties = {
-  flex: '0 0 auto',
-  width: 34,
-  textAlign: 'right',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  opacity: 0.62,
-  fontVariantNumeric: 'tabular-nums',
-  whiteSpace: 'nowrap',
-}
-
-const balanceHeadlineRowStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'baseline',
-  gap: 6,
-  marginTop: 4,
-}
-
-const balanceHeadlineStyle: CSSProperties = {
-  fontSize: 18,
-  fontWeight: 650,
-  lineHeight: '22px',
-  color: 'var(--dsw-alias-label-primary, CanvasText)',
-  fontVariantNumeric: 'tabular-nums',
-}
-
-const balanceHeadlineUnitStyle: CSSProperties = {
-  fontSize: 9,
-  lineHeight: '13px',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  opacity: 0.6,
-  whiteSpace: 'nowrap',
-}
-
-const balanceGridStyle: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-  gap: 6,
-  marginTop: 7,
-}
-
-const balanceMetricStyle: CSSProperties = {
-  minWidth: 0,
-}
-
-const balanceMetricLabelStyle: CSSProperties = {
-  display: 'block',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontSize: 9,
-  lineHeight: '13px',
-  opacity: 0.66,
-  whiteSpace: 'nowrap',
-}
-
-const balanceMetricValueStyle: CSSProperties = {
-  display: 'block',
-  overflow: 'hidden',
-  color: 'var(--dsw-alias-label-primary, CanvasText)',
-  fontSize: 12,
-  lineHeight: '17px',
-  fontWeight: 650,
-  fontVariantNumeric: 'tabular-nums',
-  textOverflow: 'ellipsis',
-  whiteSpace: 'nowrap',
-}
-
-const budgetRowStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  flexWrap: 'wrap',
-  gap: 8,
-  marginTop: 9,
-}
-
-const dailyTargetStyle: CSSProperties = {
-  marginLeft: 'auto',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontSize: 10,
-  lineHeight: '15px',
-  fontVariantNumeric: 'tabular-nums',
-  whiteSpace: 'nowrap',
-}
-
-const budgetCaptionRowStyle: CSSProperties = {
-  display: 'flex',
-  justifyContent: 'space-between',
-  gap: 8,
-  marginTop: 4,
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontSize: 9,
-  lineHeight: '13px',
-  opacity: 0.78,
-  fontVariantNumeric: 'tabular-nums',
-}
-
-const dangerTextStyle: CSSProperties = {
-  color: 'var(--dsw-alias-state-danger-primary, #f85149)',
-}
-
-const warnTextStyle: CSSProperties = {
-  color: 'var(--dsw-alias-state-warning-primary, #d29922)',
-}
-
-const tinyHintStyle: CSSProperties = {
-  marginTop: 6,
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontSize: 9,
-  lineHeight: '13px',
-  opacity: 0.62,
-}
-
-const syncRowStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  gap: 5,
-  marginTop: 6,
-}
-
-const syncStatusStyle: CSSProperties = {
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 4,
-  marginLeft: 6,
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontSize: 9,
-  lineHeight: '13px',
-  opacity: 0.7,
-  whiteSpace: 'nowrap',
-}
-
-const syncDotStyle = (color: string): CSSProperties => ({
-  width: 5,
-  height: 5,
-  flex: '0 0 auto',
-  borderRadius: 999,
-  background: color,
-})
-
-const passwordInputStyle: CSSProperties = {
-  flex: '1 1 auto',
-  minWidth: 0,
-  boxSizing: 'border-box',
-  padding: '3px 6px',
-  border: '1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.35))',
-  borderRadius: 5,
-  background: 'var(--dsw-alias-bg-overlay, Canvas)',
-  color: 'var(--dsw-alias-label-primary, CanvasText)',
-  font: 'inherit',
-  fontSize: 10,
-  lineHeight: '16px',
-}
-
-const miniButtonStyle: CSSProperties = {
-  flex: '0 0 auto',
-  padding: '2px 6px',
-  border: '1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.35))',
-  borderRadius: 5,
-  background: 'transparent',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  font: 'inherit',
-  fontSize: 9,
-  lineHeight: '14px',
-  whiteSpace: 'nowrap',
-  cursor: 'pointer',
-}
-
-const primaryMiniButtonStyle: CSSProperties = {
-  ...miniButtonStyle,
-  borderColor: 'transparent',
-  background: 'var(--dsw-alias-label-primary, CanvasText)',
-  color: 'var(--dsw-alias-bg-overlay, Canvas)',
-  fontWeight: 600,
-}
-
-const linkButtonStyle: CSSProperties = {
-  flex: '0 0 auto',
-  padding: 0,
-  border: 0,
-  background: 'transparent',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  font: 'inherit',
-  fontSize: 9,
-  lineHeight: '14px',
-  textDecoration: 'underline',
-  opacity: 0.64,
-  cursor: 'pointer',
-}
-
-const customPanelStyle: CSSProperties = {
-  marginBottom: 9,
-  padding: '7px 8px',
-  borderRadius: 7,
-  background: 'var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.09))',
-}
-
-const customDateRowStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  gap: 5,
-}
-
-const dateInputStyle: CSSProperties = {
-  minWidth: 0,
-  flex: '1 1 0',
-  boxSizing: 'border-box',
-  padding: '2px 4px',
-  border: '1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.35))',
-  borderRadius: 4,
-  background: 'var(--dsw-alias-bg-overlay, Canvas)',
-  color: 'var(--dsw-alias-label-primary, CanvasText)',
-  font: 'inherit',
-  fontSize: 9,
-  lineHeight: '14px',
-}
-
-const sessionCountStyle: CSSProperties = {
-  flex: '0 0 auto',
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontSize: 9,
-  opacity: 0.64,
-  fontVariantNumeric: 'tabular-nums',
-  whiteSpace: 'nowrap',
-}
-
-const footerStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  flexWrap: 'wrap',
-  gap: 5,
-  marginTop: 10,
-  paddingTop: 8,
-  borderTop: '1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22))',
-}
-
-const stopLabelStyle: CSSProperties = {
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 4,
-  color: 'var(--dsw-alias-label-secondary, CanvasText)',
-  fontSize: 9,
-  lineHeight: '14px',
-  whiteSpace: 'nowrap',
-}
-
-const stopInputStyle: CSSProperties = {
-  width: 46,
-  boxSizing: 'border-box',
-  padding: '1px 3px',
-  border: '1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.35))',
-  borderRadius: 4,
-  background: 'var(--dsw-alias-bg-overlay, Canvas)',
-  color: 'var(--dsw-alias-label-primary, CanvasText)',
-  font: 'inherit',
-  fontSize: 9,
-  lineHeight: '14px',
-  fontVariantNumeric: 'tabular-nums',
 }
 
 // ---------------------------------------------------------------------------
@@ -4213,11 +2827,7 @@ function LedgerHud(
       : (list.byId[sessionKey as keyof typeof list.byId]?.displayTitle ?? null),
   )
   const chatOption = chatOptions.find((option) => option.sessionId === sessionKey)
-  const runtimeTitle = followingChat
-    ? runtimeSessionTitle(props as unknown as Record<string, unknown>)
-    : null
   const sessionTitle =
-    runtimeTitle ??
     chatOption?.title ??
     (selectedRowTitle !== null && selectedRowTitle !== sessionKey ? selectedRowTitle : null) ??
     (domSessionTitle.sessionKey === sessionKey ? domSessionTitle.title : null) ??
@@ -4518,9 +3128,13 @@ function LedgerHud(
   }, [timeframe, dayStart, weekStart, monthStart, customStartMs, selectedEntries])
 
   // "True period spend" is the API's own balance movement, not local math.
+  const periodWindowEnd =
+    timeframe === 'custom' && customEndExclusive !== null
+      ? Math.min(nowMs, customEndExclusive)
+      : nowMs
   const apiPeriodSpend = useMemo(
-    () => apiSpendInWindow(balanceHistory, trueBalance, periodWindowStart, nowMs),
-    [balanceHistory, trueBalance, periodWindowStart, nowMs],
+    () => apiSpendInWindow(balanceHistory, trueBalance, periodWindowStart, periodWindowEnd),
+    [balanceHistory, trueBalance, periodWindowStart, periodWindowEnd],
   )
   const ledgerPeriodSpend = trueSelectedCost
   const periodSpendIsEstimate = apiPeriodSpend === null
@@ -4672,7 +3286,7 @@ function LedgerHud(
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [open, minimized, panel, sessionKey])
+  }, [open, minimized, panel])
 
   // Fold any legacy per-session ledgers into the global database once on mount.
   useEffect(() => {
@@ -4697,48 +3311,51 @@ function LedgerHud(
     const poll = async (): Promise<void> => {
       if (hostPollInFlightRef.current) return
       hostPollInFlightRef.current = true
-      const storedCursor = readStoredNumber(HOST_CURSOR_KEY, 0)
-      const controller = new AbortController()
-      const timeout = window.setTimeout(() => controller.abort(), HOST_FETCH_TIMEOUT_MS)
+      const abortController = new AbortController()
+      const timeout = window.setTimeout(() => abortController.abort(), HOST_FETCH_TIMEOUT_MS)
       try {
-        const response = await fetch(`${HOST_USAGE_ENDPOINT}?since=${storedCursor}`, {
-          method: 'GET',
-          headers: { accept: 'application/json' },
-          cache: 'no-store',
-          signal: controller.signal,
-        })
-        if (response.status === 404) {
-          // The host half is not installed on this surface: project locally.
-          settle('inactive')
-          return
+        for (let page = 0; page < 10 && !cancelled; page += 1) {
+          const storedCursor = readStoredNumber(HOST_CURSOR_KEY, 0)
+          const response = await fetch(`${HOST_USAGE_ENDPOINT}?since=${storedCursor}`, {
+            method: 'GET',
+            headers: { accept: 'application/json' },
+            cache: 'no-store',
+            signal: abortController.signal,
+          })
+          if (response.status === 404) {
+            // The host half is not installed on this surface: project locally.
+            settle('inactive')
+            return
+          }
+          // Any other non-2xx is transient; keep the previous probe state and retry.
+          if (!response.ok) return
+          const payload: unknown = await response.json()
+          if (
+            !isRecord(payload) ||
+            payload.format !== 'usage-popup.host-usage' ||
+            payload.version !== 1 ||
+            !Array.isArray(payload.records) ||
+            typeof payload.cursor !== 'number'
+          ) {
+            settle('inactive')
+            return
+          }
+          const entries = entriesForHostRecords(payload.records, readSessionIndex(controller.ctx))
+          const reset = hostCursorWasReset(payload.cursor, storedCursor, payload.reset)
+          if (entries.length > 0 || reset) {
+            const merged = mergeLedger(
+              mergeLedger(ledgerRef.current, readLedgerDatabase()),
+              entries,
+            )
+            writeUniversalLedger(merged)
+            ledgerRef.current = merged
+            if (!cancelled) setLedgerEntries(merged)
+            notifyLedgerChanged()
+          }
+          writeStored(HOST_CURSOR_KEY, String(payload.cursor))
+          settle('active')
+          if (payload.hasMore !== true || payload.records.length === 0) break
         }
-        // Any other non-2xx is transient; keep the previous probe state and retry.
-        if (!response.ok) return
-        const payload: unknown = await response.json()
-        if (
-          !isRecord(payload) ||
-          payload.format !== 'usage-popup.host-usage' ||
-          payload.version !== 1 ||
-          !Array.isArray(payload.records) ||
-          typeof payload.cursor !== 'number'
-        ) {
-          settle('inactive')
-          return
-        }
-        const entries = entriesForHostRecords(payload.records, readSessionIndex())
-        const reset = hostCursorWasReset(payload.cursor, storedCursor, payload.reset)
-        if (entries.length > 0 || reset) {
-          const merged = mergeLedger(
-            mergeLedger(ledgerRef.current, readLedgerDatabase()),
-            entries,
-          )
-          writeUniversalLedger(merged)
-          ledgerRef.current = merged
-          if (!cancelled) setLedgerEntries(merged)
-          notifyLedgerChanged()
-        }
-        writeStored(HOST_CURSOR_KEY, String(payload.cursor))
-        settle('active')
       } catch {
         // Network error or timeout: keep the previous state (never flip to
         // inactive, which would re-enable projection and double count).
@@ -4946,11 +3563,10 @@ function LedgerHud(
     })
   }, [activeChatId, live.usage, live.models, activeChatTitle, hostProbe])
 
-  // Keep the DOM fallbacks current without reading transcript text: model-seat
-  // contributions write data-model-id / data-provider-id and aria-label, and
-  // the active session row/header supplies a best-effort id and title.
+  // Keep the DOM fallbacks current when the panel is open and projection metadata is missing.
+  const needsDomFallback = open && (activeChatId === null || live.models.selected === null)
   useEffect(() => {
-    if (typeof document === 'undefined' || typeof window === 'undefined') return
+    if (!needsDomFallback || typeof document === 'undefined' || typeof window === 'undefined') return
     let frame = 0
     const refresh = (): void => {
       frame = 0
@@ -4995,13 +3611,15 @@ function LedgerHud(
       window.clearInterval(timer)
       if (frame !== 0) window.cancelAnimationFrame(frame)
     }
-  }, [sessionKey])
+  }, [needsDomFallback, sessionKey])
 
-  // One-second tick keeps the countdown, budget caption and sync age live.
+  // One-second tick keeps the countdown, budget caption and sync age live while visible.
   useEffect(() => {
+    if (!open || minimized) return
+    setNowMs(Date.now())
     const timer = window.setInterval(() => setNowMs(Date.now()), 1_000)
     return () => window.clearInterval(timer)
-  }, [])
+  }, [open, minimized])
 
   // --- automatic true-balance sync -----------------------------------------
 
@@ -5444,7 +4062,7 @@ function LedgerHud(
               type="button"
               data-usage-hud-no-drag=""
               aria-label="Close the True-sync ledger"
-              title="Close the ledger (reopen it from the sidebar)"
+              title="Close the ledger (reopen it from Plugin Tools)"
               onClick={closePanel}
               style={iconButtonStyle}
             >
@@ -5488,7 +4106,7 @@ function LedgerHud(
                 style={timeframeGroupStyle}
                 role="group"
                 aria-label="Usage timeframe"
-                title="Day, Week and Month always sum every saved chat in the global ledger. Custom also lets you include/exclude individual chats."
+                title="Day, Week and Month always sum every saved chat in the global ledger."
               >
                 {(
                   [

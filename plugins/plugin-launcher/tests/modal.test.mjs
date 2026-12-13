@@ -108,12 +108,21 @@ check(createLauncherController(storage).getOpen() === true, 'open state is persi
 // --- selection -------------------------------------------------------------
 const registry = createLauncherRegistry()
 let opened = 0
-registry.register({ id: 'a', label: 'A', onOpen: () => { opened += 1 } })
+let openDuringCallback = null
 const openController = createLauncherController(null)
+registry.register({
+  id: 'a',
+  label: 'A',
+  onOpen: () => {
+    opened += 1
+    openDuringCallback = openController.getOpen()
+  },
+})
 openController.setOpen(true)
 check(runTool(registry, openController, 'a') === true, 'runTool launches a known tool')
 check(opened === 1, 'runTool invokes the tool callback')
-check(openController.getOpen() === false, 'runTool closes the modal before/with launch')
+check(openDuringCallback === false, 'runTool closes the modal before invoking onOpen')
+check(openController.getOpen() === false, 'runTool keeps the modal closed after launch')
 openController.setOpen(true)
 check(runTool(registry, openController, 'absent') === false, 'runTool ignores an absent tool')
 check(openController.getOpen() === true, 'an absent tool does not close the modal')

@@ -1,4 +1,6 @@
 import { writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 export const name = 'architect-tool-restrict'
 // `tools` is the only hard dependency: the enforcement guard must be
@@ -61,6 +63,8 @@ const WORKER_DENY = [
   'mnemon_view_route',
 ]
 
+const DENY_SET = new Set(DENY)
+const WORKER_DENY_SET = new Set(WORKER_DENY)
 const DELEGATION_TOOLS = new Set(['subagent', 'subagent_fork', 'delegate'])
 const PENDING_TTL_MS = 5 * 60 * 1000
 const MAX_PENDING = 16
@@ -88,10 +92,9 @@ const RESULT_TAIL_BYTES = 24576
 const ARCHITECT_EFFORT = 'high'
 const WORKER_EFFORT = 'low'
 
-const ROSTER_DUMP =
-  'C:/Users/Administrator/Documents/deepseek-harness/default-workspace/presets/architect-preset/.roster.json'
-const DIAG_DUMP =
-  'C:/Users/Administrator/Documents/deepseek-harness/default-workspace/presets/architect-preset/.diag.json'
+const PRESET_DIR = dirname(fileURLToPath(import.meta.url))
+const DEFAULT_ROSTER_DUMP = join(PRESET_DIR, '.roster.json')
+const DEFAULT_DIAG_DUMP = join(PRESET_DIR, '.diag.json')
 
 const MAIN_DENY_REASON = (toolName) =>
   `ROLE VIOLATION: the Architect main agent has no file/shell/inspection tools. ` +
@@ -169,6 +172,28 @@ function toolResultText(content) {
   return parts.join('\n')
 }
 
+/** Slice up to `maxBytes` from the start of `buffer` without splitting a UTF-8 code point. */
+function sliceUtf8Head(buffer, maxBytes) {
+  let end = Math.min(maxBytes, buffer.length)
+  // Step back over any trailing continuation bytes (10xxxxxx) to the leading byte.
+  let lead = end - 1
+  while (lead >= 0 && (buffer[lead] & 0xc0) === 0x80) lead -= 1
+  if (lead >= 0 && end > lead) {
+    const first = buffer[lead]
+    const expected =
+      (first & 0x80) === 0 ? 1 : (first & 0xe0) === 0xc0 ? 2 : (first & 0xf0) === 0xe0 ? 3 : 4
+    if (lead + expected > end) end = lead
+  }
+  return buffer.subarray(0, end).toString('utf8')
+}
+
+/** Slice up to `maxBytes` from the end of `buffer` without splitting a UTF-8 code point. */
+function sliceUtf8Tail(buffer, maxBytes) {
+  let start = Math.max(0, buffer.length - maxBytes)
+  while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) start += 1
+  return buffer.subarray(start).toString('utf8')
+}
+
 /**
  * Head+tail truncation for one oversized tool result. Only the result currently
  * being committed changes: prior turns are already durable session history and
@@ -180,8 +205,8 @@ function truncatedToolResultContent(content) {
   if (text === undefined) return undefined
   const buffer = Buffer.from(text, 'utf8')
   if (buffer.length <= MAX_RESULT_BYTES) return undefined
-  const head = buffer.subarray(0, RESULT_HEAD_BYTES).toString('utf8')
-  const tail = buffer.subarray(buffer.length - RESULT_TAIL_BYTES).toString('utf8')
+  const head = sliceUtf8Head(buffer, RESULT_HEAD_BYTES)
+  const tail = sliceUtf8Tail(buffer, RESULT_TAIL_BYTES)
   const omitted = buffer.length - RESULT_HEAD_BYTES - RESULT_TAIL_BYTES
   const marker =
     `\n\n[... TRUNCATED ${omitted} of ${buffer.length} bytes of this tool result; ` +
@@ -230,7 +255,7 @@ function installResultTruncation(ctx, agent) {
   }
 }
 
-async function dumpRoster(ctx) {
+async function dumpRoster(ctx, dumpPath = DEFAULT_ROSTER_DUMP) {
   try {
     const presets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : undefined
     if (!presets?.list) return
@@ -240,7 +265,7 @@ async function dumpRoster(ctx) {
       name: preset.name,
       broken: preset.broken ?? null,
     }))
-    writeFileSync(ROSTER_DUMP, JSON.stringify(interesting, null, 2))
+    writeFileSync(dumpPath, JSON.stringify(interesting, null, 2))
   } catch (error) {
     warn(ctx, `roster dump failed: ${errorMessage(error)}`)
   }
@@ -465,13 +490,14 @@ function installGlobalGuard(ctx, guard) {
 }
 
 export function apply(ctx, config) {
-  if (config?.dumpRoster !== false) setTimeout(() => void dumpRoster(ctx), 5000)
+  const rosterDumpPath = typeof config?.rosterDumpPath === 'string' ? config.rosterDumpPath : DEFAULT_ROSTER_DUMP
+  const diagDumpPath = typeof config?.diagDumpPath === 'string' ? config.diagDumpPath : DEFAULT_DIAG_DUMP
+  if (config?.dumpRoster === true) setTimeout(() => void dumpRoster(ctx, rosterDumpPath), 5000)
 
-  const diagnostics = config?.diagnostics !== false
+  const diagnostics = config?.diagnostics === true
 
   const pending = []
   const states = new Map()
-  const parentOf = new Map()
   const architectIds = new Set()
   const disposers = new Map()
 
@@ -490,16 +516,19 @@ export function apply(ctx, config) {
   const flushDiag = () => {
     if (!diag) return
     try {
-      writeFileSync(DIAG_DUMP, JSON.stringify(diag, null, 2))
+      writeFileSync(diagDumpPath, JSON.stringify(diag, null, 2))
     } catch {
       // diagnostics must never affect behavior
     }
   }
   if (diag) flushDiag()
 
-  const takePending = () => {
-    const now = Date.now()
+  const prunePending = (now = Date.now()) => {
     while (pending.length > 0 && now - pending[0].at > PENDING_TTL_MS) pending.shift()
+  }
+
+  const takePending = () => {
+    prunePending()
     return pending.shift()
   }
 
@@ -546,7 +575,6 @@ export function apply(ctx, config) {
         agent?.session?.meta?.parentSession ??
         agent?.options?.parentSession,
     )
-    if (parent !== undefined) parentOf.set(key, parent)
 
     let state
     if (isSubagent(agent)) {
@@ -620,15 +648,16 @@ export function apply(ctx, config) {
       if (state.role === 'main') {
         if (DELEGATION_TOOLS.has(toolName)) {
           // Untagged delegations are valid; only the outstanding queue is bounded.
+          prunePending()
           if (pending.length >= MAX_PENDING) return DELEGATION_BUSY
           pending.push({ at: Date.now() })
           return undefined
         }
-        if (DENY.includes(toolName)) return MAIN_DENY_REASON(toolName)
+        if (DENY_SET.has(toolName)) return MAIN_DENY_REASON(toolName)
         return undefined
       }
 
-      if (WORKER_DENY.includes(toolName)) return WORKER_DENY_REASON(toolName)
+      if (WORKER_DENY_SET.has(toolName)) return WORKER_DENY_REASON(toolName)
       // No call-count cap: workers may keep making sequential cached calls.
       return undefined
     } catch (error) {

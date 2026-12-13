@@ -1,7 +1,7 @@
 {
   "name": "usage-popup",
   "version": "0.3.0",
-  "description": "Composer token-usage popup for DeepSeek Harness",
+  "description": "True-sync token and cost ledger for DeepSeek Harness",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -39,7 +39,9 @@
     }
   },
   "scripts": {
-    "build": "node scripts/build.mjs"
+    "build": "node scripts/build.mjs",
+    "test": "npm run build && node test/logic.test.mjs && node test/host.test.mjs && node test/transport.test.mjs && node test/integration.test.mjs && node test/client.test.mjs",
+    "prepack": "npm run build"
   },
   "engines": {
     "dsh": "^0.2.2-rc.1"

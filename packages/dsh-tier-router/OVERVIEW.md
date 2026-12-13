@@ -6,10 +6,10 @@ The locally patched `dsh-tier-router@0.6.0` package: a prepacked npm tarball plu
 
 | File | Purpose |
 | --- | --- |
-| [`dsh-tier-router-0.6.0.tgz`](./dsh-tier-router-0.6.0.tgz) | The patched package build (121,540 bytes). Packed from a router source checkout with both patches applied; also contains the package's `cordis.patch.yml`, client bundle, `lib/`, types, and `.orig-*` backup copies from the patch run. The profile installs this exact file via `file:`. |
+| [`dsh-tier-router-0.6.0.tgz`](./dsh-tier-router-0.6.0.tgz) | The patched package build. Packed from a router source checkout with both patches applied; contains the package's `cordis.patch.yml`, client bundle, `lib/`, and types (cleaned of `.orig-*` backup files). The profile installs this exact file via `file:`. |
 | [`dsh-tier-router-0.6.0-tier-fallbacks.patch`](./dsh-tier-router-0.6.0-tier-fallbacks.patch) | Fallback-routing patch. Adds `easyFallbacks`/`hardFallbacks` arrays to the settings schema and types, extends chain resolution in `lib/router.js` so a tier walks its own fallbacks before the next-nearest tier, and updates the example `cordis.patch.yml` with the google → google-vertex → zai → zai-2 easy chain. |
 | [`dsh-tier-router-0.6.0-worker-usage.patch`](./dsh-tier-router-0.6.0-worker-usage.patch) | Worker/usage patch. Adds the virtual `WORKER = 'worker'` model (skips classification and always uses the easy chain), the fallback-array defaults and schema fields, local provider-independent token accounting in `lib/router.js` (totals, per-model, per-session, per-worker), and a `GET /tier-router/api/usage` route in `lib/models-api.js`. |
-| [`README.md`](./README.md) | Original patch write-up: what each patch adds, the staged apply procedure, the pnpm-store hardlink warning, restart requirement, upgrade caveat, risk analysis, verification performed, and SHA-256 hashes. It predates the folder move, so treat the path examples in it as historical and prefer this `OVERVIEW.md` for the current layout. |
+| [`README.md`](./README.md) | Concise patch record: what each patch adds, config example, effective routing chains, pnpm-store hardlink warning, and restart/upgrade caveats. |
 | [`OVERVIEW.md`](./OVERVIEW.md) | This feature dictionary. |
 
 ## How It Works & Wiring
@@ -46,4 +46,4 @@ The locally patched `dsh-tier-router@0.6.0` package: a prepacked npm tarball plu
 - **pnpm-store hardlink warning (critical):** `dsh-tier-router` is installed into the hoisted pnpm store, where `patch` writes through hardlinks and can corrupt the shared store. The original apply procedure therefore copied the package to a physical directory first (`apply.sh`) and only then patched. Do not run the raw patch against the hoisted install.
 - **Upgrades revert the patch:** any `npm`/`pnpm` install or upgrade of `dsh-tier-router` replaces the package with fresh store-hardlinked files. Re-apply/rebuild after a reinstall; re-check the hunks if the version changes. The `cordis.patch.yml` `easyFallbacks` key survives an upgrade but stock 0.6.0 ignores it, silently returning to single-route behavior.
 - **Restart requirement:** host plugin code and the settings section are loaded at boot. The patched `lib/*.js` and the YAML change do not take effect until a full DSH backend restart.
-- **Source-machine paths:** the profile's `file:` path is absolute (`C:/Users/Administrator/...`); update it on a new machine. The in-repo `README.md` still contains older `node_modules/...` and `.dsh-work/...` examples from before this consolidation.
+- **Source-machine paths:** the profile's `file:` path is absolute (`C:/Users/Administrator/...`); update it on a new machine.

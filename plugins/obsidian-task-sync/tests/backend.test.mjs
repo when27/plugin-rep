@@ -316,3 +316,50 @@ test('validates skill tree filenames and reads/lists trees securely', async () =
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('CRLF last-line delete without trailing newline leaves no dangling CR', () => {
+  const crlfNoTrail = '- [ ] First\r\n- [ ] Last'
+  assert.equal(deleteTaskFromContent(crlfNoTrail, 2, '- [ ] Last'), '- [ ] First')
+  assert.equal(removeTaskLinesFromContent(crlfNoTrail, [2]), '- [ ] First')
+})
+
+test('YAML frontmatter # comments are not parsed as section headings', () => {
+  const md = '---\ntitle: Demo\n# frontmatter comment\n---\n\n- [ ] Real task\n'
+  const tasks = parseTasks(md)
+  assert.equal(tasks.length, 1)
+  assert.equal(tasks[0].section, null)
+  const tree = parseSkillTree('---\n# yaml comment\n---\n\n# Tree\n\n## Lane\n- [ ] Node · 2\n')
+  assert.equal(tree.title, 'Tree')
+  assert.equal(tree.lanes.length, 1)
+})
+
+test('rejects null-byte filenames and symlink escapes outside vault root', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ots-sec-root-'))
+  const outside = await mkdtemp(path.join(tmpdir(), 'ots-sec-outside-'))
+  try {
+    await assert.rejects(
+      readDocument(root, '2026-11-09-Checklist-Bad\0.md'),
+      /must be named/i,
+    )
+    const secret = path.join(outside, 'secret.md')
+    await writeFile(secret, '- [ ] Secret\n')
+    const linkPath = path.join(root, '2026-11-09-Checklist-Leak.md')
+    let linked = false
+    try {
+      const { symlink } = await import('node:fs/promises')
+      await symlink(secret, linkPath)
+      linked = true
+    } catch {
+      // On Windows without Developer Mode, file symlinks may return EPERM; skip symlink assertion if unprivileged.
+    }
+    if (linked) {
+      await assert.rejects(
+        readDocument(root, '2026-11-09-Checklist-Leak.md'),
+        /symlink/i,
+      )
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+    await rm(outside, { recursive: true, force: true })
+  }
+})

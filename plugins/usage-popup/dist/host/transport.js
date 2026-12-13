@@ -72,7 +72,8 @@ function newAccumulator() {
 function addTool(target, name, requests) {
     if (name === null || !(requests > 0))
         return;
-    target.set(name, (target.get(name) ?? 0) + requests);
+    // Cumulative usage frames in SSE streams repeat prior totals; keep the high-water mark.
+    target.set(name, Math.max(target.get(name) ?? 0, requests));
 }
 /** Map a provider `*_requests` counter key to a canonical tool name. */
 function counterKeyToTool(key) {
@@ -377,11 +378,11 @@ function observeInBackground(response, sessionId, options, stats) {
             for (const tool of parsed.tools) {
                 try {
                     options.onTools?.(tool, sessionId);
+                    stats.serverToolFees += 1;
                 }
                 catch {
                     stats.errors += 1;
                 }
-                stats.serverToolFees += 1;
             }
         }
         catch {
@@ -427,7 +428,7 @@ export function installFetchTransport(options = {}) {
                 stats.errors += 1;
             }
         }
-        if (!isModelEndpoint(url))
+        if (method !== 'POST' || !isModelEndpoint(url))
             return original.call(this, input, effectiveInit);
         stats.intercepted += 1;
         const result = original.call(this, input, effectiveInit);
@@ -459,11 +460,10 @@ export function installFetchTransport(options = {}) {
             try {
                 if (target[TRANSPORT_SYMBOL] === handle)
                     delete target[TRANSPORT_SYMBOL];
-                else
-                    target[TRANSPORT_SYMBOL] = undefined;
             }
             catch {
-                target[TRANSPORT_SYMBOL] = undefined;
+                if (target[TRANSPORT_SYMBOL] === handle)
+                    target[TRANSPORT_SYMBOL] = undefined;
             }
             stats.installed = false;
         },

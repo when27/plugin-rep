@@ -14,23 +14,7 @@ const require = createRequire(import.meta.url)
 const here = path.dirname(fileURLToPath(import.meta.url))
 const sourcePath = path.join(here, '..', 'src', 'index.tsx')
 
-let typescript
-for (const candidate of [
-  'typescript',
-  path.join(here, '..', 'node_modules', 'typescript'),
-  path.join(here, '..', '..', 'obsidian-task-sync', 'node_modules', 'typescript'),
-]) {
-  try {
-    typescript = require(candidate)
-    break
-  } catch {
-    /* try the next candidate */
-  }
-}
-if (typescript === undefined) {
-  console.error('Cannot load typescript; run `npm install` in plugins/plugin-launcher.')
-  process.exit(1)
-}
+const typescript = require('typescript')
 
 const source = readFileSync(sourcePath, 'utf8')
 const js = typescript.transpileModule(source, {

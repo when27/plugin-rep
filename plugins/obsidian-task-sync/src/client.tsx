@@ -8,16 +8,29 @@
 
 import {
   Fragment,
-  createContext,
   createElement,
   useCallback,
-  useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from 'react'
 import { createPortal } from 'react-dom'
+import { launcherRegistry } from './client/launcher'
+import { LocaleContext, en, useT, zh } from './client/locale'
+import {
+  LANE_COLORS,
+  RANKS,
+  TREE_COL_STEP,
+  TREE_PAD,
+  layoutSkillTree,
+  markTreeSeeded,
+  rankFor,
+  treeSeedDone,
+  withToggledNode,
+} from './client/skill-tree-model'
+import CSS from './client/styles.css'
 
 export const name = 'obsidian-task-sync'
 export const inject = ['slots', 'locale']
@@ -62,317 +75,12 @@ const ALLOWED_OPS = new Set([
   'tree/create',
 ])
 
-// ---------------------------------------------------------------------------
-// plugin-launcher registration bridge.
-//
-// The unified Plugin Tools button is a sibling client bundle, so this plugin
-// cannot import it. Both halves pin the same versioned global registry: the
-// first bundle to evaluate creates it, the other adopts it. Keep this contract
-// byte-compatible with `plugins/plugin-launcher/src/index.tsx`.
-// ---------------------------------------------------------------------------
-
-const LAUNCHER_REGISTRY_KEY = '__DSH_PLUGIN_LAUNCHER_V1__'
-
-function launcherRegistry(host = typeof window === 'undefined' ? {} : window) {
-  const existing = host[LAUNCHER_REGISTRY_KEY]
-  if (
-    existing !== null &&
-    typeof existing === 'object' &&
-    existing.version === 1 &&
-    typeof existing.register === 'function' &&
-    typeof existing.getSnapshot === 'function' &&
-    typeof existing.subscribe === 'function'
-  ) {
-    return existing
-  }
-  const tools = new Map()
-  const listeners = new Set()
-  let snapshot = []
-  const emit = () => {
-    snapshot = Array.from(tools.values()).sort((left, right) => {
-      const order = (left.order ?? 0) - (right.order ?? 0)
-      return order !== 0 ? order : left.label.localeCompare(right.label)
-    })
-    for (const listener of Array.from(listeners)) {
-      try {
-        listener()
-      } catch {
-        /* a broken subscriber must not break registration */
-      }
-    }
-  }
-  const registry = {
-    version: 1,
-    register(tool) {
-      tools.set(tool.id, tool)
-      emit()
-      return () => {
-        if (tools.get(tool.id) !== tool) return
-        tools.delete(tool.id)
-        emit()
-      }
-    },
-    getSnapshot: () => snapshot,
-    subscribe(listener) {
-      listeners.add(listener)
-      return () => {
-        listeners.delete(listener)
-      }
-    },
-    get: (id) => tools.get(id) ?? null,
-    select(id) {
-      const tool = tools.get(id)
-      if (tool === undefined) return false
-      tool.onOpen()
-      return true
-    },
-  }
-  try {
-    Object.defineProperty(host, LAUNCHER_REGISTRY_KEY, {
-      value: registry,
-      configurable: true,
-      enumerable: false,
-    })
-  } catch {
-    host[LAUNCHER_REGISTRY_KEY] = registry
-  }
-  return registry
+export function __layoutSkillTree(doc) {
+  return layoutSkillTree(doc)
 }
 
-// ---------------------------------------------------------------------------
-// Locale
-// ---------------------------------------------------------------------------
-
-const en = {
-  open: 'Open Obsidian checklist',
-  toolDescription: 'Daily checklist, focus timer and skill tree, synced with your vault',
-  widget: 'Obsidian checklist',
-  setupTitle: 'Connect your Obsidian folder',
-  setupBody:
-    'Choose the folder where daily checklist markdown files live. Harness reads and writes them locally for you.',
-  vaultPath: 'Absolute folder path',
-  vaultExample: 'C:\\Users\\you\\Obsidian\\Checklists',
-  connect: 'Connect folder',
-  connecting: 'Connecting…',
-  connectHint: 'The path must be absolute and already exist.',
-  settings: 'Checklist settings',
-  close: 'Close',
-  refresh: 'Refresh now',
-  changeFolder: 'Change folder',
-  vaultFolder: 'Vault folder',
-  fileNaming: 'File naming',
-  fileNamingHint: 'Files use YYYY-MM-DD-Checklist-<Title>.md.',
-  live: 'Live',
-  polling: 'Polling',
-  offline: 'Offline',
-  syncing: 'Syncing',
-  completed: 'complete',
-  left: 'left',
-  today: 'Today',
-  previous: 'Previous checklist',
-  next: 'Next checklist',
-  chooseFile: 'Choose checklist',
-  noChecklistToday: 'No checklist for today',
-  noChecklistBody: 'Create one markdown file and start adding tasks. Notes and formatting stay untouched.',
-  createToday: "Create today's checklist",
-  createHint: 'The file is created inside your vault, not in Harness storage.',
-  checklistTitle: 'Checklist title',
-  create: 'Create',
-  creating: 'Creating…',
-  noTasks: 'No tasks yet. Add the first one below.',
-  addPlaceholder: 'Add a task, then press Enter',
-  add: 'Add task',
-  deleteTask: 'Delete task',
-  drag: 'Drag to reorder',
-  saved: 'Saved to the markdown file',
-  lastSync: 'Last sync',
-  justNow: 'just now',
-  missingTitle: 'This checklist is gone',
-  missingBody: 'The file was removed outside Harness. Pick another checklist or create today’s.',
-  goToday: 'Go to today',
-  hideWidget: 'Hide the checklist widget',
-  closeWidget: 'Close the checklist widget',
-  dragWidget: 'Drag to move the checklist widget. Arrow keys nudge it.',
-  loadError: 'The checklist could not be loaded',
-  created: 'Checklist created',
-  settingsIntro: 'Every write goes through the Harness Host, which rewrites only the affected line.',
-  absoluteOnly: 'Only absolute paths are accepted.',
-  tasks: 'tasks',
-  progress: 'Progress',
-  rollover: 'Rollover uncompleted',
-  rollingOver: 'Rolling over…',
-  rolledOver: 'Rolled over',
-  tasksTo: 'task(s) to',
-  noRollover: 'No uncompleted tasks to roll over',
-  rolloverHint: 'Moves every unchecked task into the next day’s checklist.',
-  focusTimer: 'Focus timer',
-  focusStart: 'Start',
-  focusPause: 'Pause',
-  focusReset: 'Reset',
-  focusEdit: 'Click to edit the focus duration',
-  focusInvalid: 'Use minutes (90) or H:MM (1:30)',
-  focusComplete: 'Focus session complete',
-  minimizeWidget: 'Minimize the checklist widget',
-  expandWidget: 'Expand the checklist widget',
-  minimizedProgress: 'Checklist progress',
-  markdownFile: 'Markdown file',
-  allSaved: 'All changes are written to the markdown file.',
-  renameHint: 'Rename the file in Obsidian to change the title.',
-  closeToast: 'Dismiss',
-  bridgePreparing: 'Connecting to the Harness bridge…',
-  bridgeWaiting: 'Waiting for the secure IPC bridge before reading your checklist folder.',
-  bridgeFailed: 'The checklist bridge is unavailable',
-  bridgeRetry: 'Try again',
-  navAria: 'Plugin views',
-  navChecklist: 'Daily checklist',
-  navTrees: 'Skill trees',
-  treeTitle: 'Skill trees',
-  currentRank: 'Current rank',
-  rankNovice: 'Novice',
-  rankProficient: 'Proficient',
-  rankMaster: 'Master',
-  rankSoftware: 'Software Engineer',
-  rankSenior: 'Senior Engineer',
-  rankPrincipal: 'Principal Engineer',
-  points: 'points',
-  pts: 'pts',
-  skills: 'skills',
-  pointsToNext: 'pts to next rank',
-  maxRank: 'Maximum rank reached',
-  treeLoading: 'Reading your skill trees…',
-  treeEmptyTitle: 'No skill tree in this folder yet',
-  treeEmptyBody:
-    'Create the bundled modern C++ tree. It is written as SkillTrees-C++.md, so Obsidian can read and edit it too.',
-  createTree: 'Create C++ skill tree',
-  creatingTree: 'Creating…',
-  seededTree: 'Created SkillTrees-C++.md in your vault',
-  treeNoVaultTitle: 'Connect a folder first',
-  treeNoVaultBody:
-    'Skill trees use the same Obsidian folder as your daily checklists. Open the checklist view to connect it.',
-  openChecklist: 'Open daily checklist',
-  lockedNode: 'Unlock the previous skill first',
-  chooseTree: 'Choose skill tree',
-  treeSyncHint: 'Check a box here or in Obsidian — both stay in sync.',
-  treeNoNodes: 'This tree has no skills yet. Add "- [ ] Skill · 3" under a heading.',
-  treeLoadError: 'The skill tree could not be loaded',
-}
-
-const zh = {
-  open: '打开 Obsidian 清单',
-  toolDescription: '每日清单、专注计时和技能树，与 Obsidian 仓库实时同步',
-  widget: 'Obsidian 清单',
-  setupTitle: '连接 Obsidian 文件夹',
-  setupBody: '选择每日清单 Markdown 文件所在的文件夹。Harness 只会在此电脑上读写这些文件。',
-  vaultPath: '文件夹绝对路径',
-  vaultExample: 'C:\\Users\\you\\Obsidian\\Checklists',
-  connect: '连接文件夹',
-  connecting: '正在连接…',
-  connectHint: '路径必须是已存在的绝对路径。',
-  settings: '清单设置',
-  close: '关闭',
-  refresh: '立即刷新',
-  changeFolder: '更换文件夹',
-  vaultFolder: 'Vault 文件夹',
-  fileNaming: '文件命名',
-  fileNamingHint: '文件名为 YYYY-MM-DD-Checklist-<Title>.md。',
-  live: '实时同步',
-  polling: '轮询同步',
-  offline: '离线',
-  syncing: '同步中',
-  completed: '已完成',
-  left: '待完成',
-  today: '今天',
-  previous: '上一个清单',
-  next: '下一个清单',
-  chooseFile: '选择清单',
-  noChecklistToday: '今天还没有清单',
-  noChecklistBody: '创建一个 Markdown 文件并开始添加任务。其他笔记和格式保持不变。',
-  createToday: '创建今日清单',
-  createHint: '文件会创建在你的 Vault 中，而不是 Harness 存储中。',
-  checklistTitle: '清单标题',
-  create: '创建',
-  creating: '创建中…',
-  noTasks: '还没有任务，在下方添加第一个。',
-  addPlaceholder: '输入任务，按 Enter 添加',
-  add: '添加任务',
-  deleteTask: '删除任务',
-  drag: '拖动排序',
-  saved: '已写入 Markdown 文件',
-  lastSync: '上次同步',
-  justNow: '刚刚',
-  missingTitle: '这个清单不见了',
-  missingBody: '文件已在 Harness 之外被删除。请选择其他清单或创建今日清单。',
-  goToday: '回到今天',
-  hideWidget: '隐藏清单小窗',
-  closeWidget: '关闭清单小窗',
-  dragWidget: '拖动以移动清单小窗，方向键可微调位置。',
-  loadError: '无法加载清单',
-  created: '清单已创建',
-  settingsIntro: '所有写入都经过 Harness Host，只重写受影响的那一行。',
-  absoluteOnly: '只接受绝对路径。',
-  tasks: '个任务',
-  progress: '进度',
-  rollover: '顺延未完成任务',
-  rollingOver: '正在顺延…',
-  rolledOver: '已顺延',
-  tasksTo: '个任务至',
-  noRollover: '没有需要顺延的未完成任务',
-  rolloverHint: '把所有未勾选的任务移到下一天的清单。',
-  focusTimer: '专注计时',
-  focusStart: '开始',
-  focusPause: '暂停',
-  focusReset: '重置',
-  focusEdit: '点击可修改专注时长',
-  focusInvalid: '请输入分钟数（90）或时:分（1:30）',
-  focusComplete: '专注时间结束',
-  minimizeWidget: '最小化清单小窗',
-  expandWidget: '展开清单小窗',
-  minimizedProgress: '清单进度',
-  markdownFile: 'Markdown 文件',
-  allSaved: '所有修改都会写入 Markdown 文件。',
-  renameHint: '在 Obsidian 中重命名文件即可修改标题。',
-  closeToast: '关闭',
-  bridgePreparing: '正在连接 Harness 桥接…',
-  bridgeWaiting: '正在等待安全 IPC 桥接就绪，然后再读取清单文件夹。',
-  bridgeFailed: '清单桥接不可用',
-  bridgeRetry: '重试',
-  navAria: '插件视图',
-  navChecklist: '每日清单',
-  navTrees: '技能树',
-  treeTitle: '技能树',
-  currentRank: '当前等级',
-  rankNovice: '新手',
-  rankProficient: '熟练',
-  rankMaster: '大师',
-  rankSoftware: '软件工程师',
-  rankSenior: '高级工程师',
-  rankPrincipal: '首席工程师',
-  points: '积分',
-  pts: '分',
-  skills: '项技能',
-  pointsToNext: '分晋级下一等级',
-  maxRank: '已达最高等级',
-  treeLoading: '正在读取技能树…',
-  treeEmptyTitle: '文件夹中还没有技能树',
-  treeEmptyBody: '创建内置的现代 C++ 技能树。它会保存为 SkillTrees-C++.md，Obsidian 同样可以读取和编辑。',
-  createTree: '创建 C++ 技能树',
-  creatingTree: '创建中…',
-  seededTree: '已在 Vault 中创建 SkillTrees-C++.md',
-  treeNoVaultTitle: '请先连接文件夹',
-  treeNoVaultBody: '技能树与每日清单使用同一个 Obsidian 文件夹。请先在每日清单视图中完成连接。',
-  openChecklist: '打开每日清单',
-  lockedNode: '请先解锁前置技能',
-  chooseTree: '选择技能树',
-  treeSyncHint: '在这里或 Obsidian 中勾选都可以，进度会保持同步。',
-  treeNoNodes: '这棵技能树还没有节点。在标题下添加 "- [ ] 技能 · 3"。',
-  treeLoadError: '无法加载技能树',
-}
-
-const localeFallback = (key) => key
-const LocaleContext = createContext(localeFallback)
-
-function useT() {
-  return useContext(LocaleContext)
+export function __rankFor(points) {
+  return rankFor(points)
 }
 
 // ---------------------------------------------------------------------------
@@ -545,7 +253,7 @@ class BridgeApi {
           ? failure.message
           : `Checklist request failed (${response.status})`,
         failure && typeof failure.code === 'string' ? failure.code : 'request-failed',
-        isRecord(data) ? data : null,
+        isRecord(data) ? { ...data, status: response.status } : { status: response.status },
       )
     }
     if (!isRecord(data)) {
@@ -602,12 +310,16 @@ class ChecklistBridge {
     let source = null
     let closed = false
     let retry
+    let failures = 0
     const open = async (refreshToken = false) => {
       if (closed) return
       try {
         const url = await this.api.eventUrl(root, file, refreshToken, tree)
         if (closed) return
         source = new EventSource(url)
+        source.addEventListener('hello', () => {
+          failures = 0
+        })
         for (const eventName of ['hello', 'document', 'files', 'tree', 'trees', 'watch-error']) {
           source.addEventListener(eventName, (event) => {
             try {
@@ -619,19 +331,23 @@ class ChecklistBridge {
         }
         source.onerror = () => {
           if (closed) return
+          failures += 1
           listener('stream-error', { message: 'Live watch disconnected' })
           source?.close()
           source = null
+          const delay = Math.min(15_000, 1_500 * Math.pow(2, Math.min(failures - 1, 3)))
           retry = setTimeout(() => {
-            if (!closed) void open(true)
-          }, 1_500)
+            if (!closed) void open(failures >= 2)
+          }, delay)
         }
       } catch (error) {
         if (closed) return
+        failures += 1
         listener('stream-error', { message: asBridgeError(error).message })
+        const delay = Math.min(15_000, 2_000 * Math.pow(2, Math.min(failures - 1, 3)))
         retry = setTimeout(() => {
-          if (!closed) void open(true)
-        }, 2_000)
+          if (!closed) void open(failures >= 2)
+        }, delay)
       }
     }
     void open()
@@ -640,10 +356,6 @@ class ChecklistBridge {
       clearTimeout(retry)
       source?.close()
     }
-  }
-
-  dispose() {
-    // EventSource lifetime belongs to ChecklistApp's subscription cleanup.
   }
 }
 
@@ -803,201 +515,6 @@ function writeVault(value) {
 }
 
 // ---------------------------------------------------------------------------
-// Progression model
-// ---------------------------------------------------------------------------
-
-const RANKS = [
-  { id: 'novice', key: 'rankNovice', min: 0 },
-  { id: 'proficient', key: 'rankProficient', min: 10 },
-  { id: 'master', key: 'rankMaster', min: 25 },
-  { id: 'engineer', key: 'rankSoftware', min: 40 },
-  { id: 'senior', key: 'rankSenior', min: 50 },
-  { id: 'principal', key: 'rankPrincipal', min: 60 },
-]
-
-function rankFor(rawPoints) {
-  const points = Number.isFinite(rawPoints) ? Math.max(0, rawPoints) : 0
-  let index = 0
-  for (let position = 0; position < RANKS.length; position += 1) {
-    if (points >= RANKS[position].min) index = position
-  }
-  const rank = RANKS[index]
-  const next = RANKS[index + 1] ?? null
-  return {
-    index,
-    rank,
-    next,
-    toNext: next === null ? 0 : Math.max(0, next.min - points),
-    progress:
-      next === null
-        ? 1
-        : Math.min(1, Math.max(0, (points - rank.min) / (next.min - rank.min))),
-  }
-}
-
-function treeSeedDone(vault) {
-  try {
-    return window.localStorage.getItem(TREE_SEED_KEY) === vault
-  } catch {
-    // A blocked localStorage means we cannot remember the seed; never write
-    // into the vault uninvited, so treat it as already seeded.
-    return true
-  }
-}
-
-function markTreeSeeded(vault) {
-  try {
-    window.localStorage.setItem(TREE_SEED_KEY, vault)
-  } catch {
-    // The tree still works; the next empty state simply offers the button.
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Skill tree layout
-// ---------------------------------------------------------------------------
-
-const LANE_COLORS = ['#7ee0bd', '#efc06e', '#79a8ff', '#c79bff']
-const TREE_NODE_W = 178
-const TREE_NODE_H = 64
-const TREE_COL_STEP = 250
-const TREE_ROW_STEP = 84
-const TREE_LANE_HEADER = 30
-const TREE_LANE_GAP = 26
-const TREE_PAD = 28
-const TREE_ROOT_H = 92
-
-function treeEdgePath(fromX, fromY, toX, toY) {
-  const curve = Math.max(34, (toX - fromX) * 0.46)
-  return `M ${Math.round(fromX)} ${Math.round(fromY)} C ${Math.round(fromX + curve)} ${Math.round(
-    fromY,
-  )}, ${Math.round(toX - curve)} ${Math.round(toY)}, ${Math.round(toX)} ${Math.round(toY)}`
-}
-
-// Left-to-right tidy layout: column = nesting depth, row = leaf order. A parent
-// is centred on its children, so a branch reads as one continuous path even
-// when the markdown nests several nodes below it.
-function layoutSkillTree(doc) {
-  const nodes = Array.isArray(doc?.nodes) ? doc.nodes : []
-  const lanes = Array.isArray(doc?.lanes) ? doc.lanes : []
-  const children = new Map()
-  for (const node of nodes) {
-    const parentKey = node.parentId ?? ''
-    const list = children.get(parentKey) ?? []
-    list.push(node)
-    children.set(parentKey, list)
-  }
-  const laneBands = []
-  const placed = []
-  let top = TREE_PAD
-  for (let laneIndex = 0; laneIndex < lanes.length; laneIndex += 1) {
-    const lane = lanes[laneIndex]
-    const laneNodes = nodes.filter((node) => node.lane === laneIndex)
-    const roots = laneNodes.filter((node) => node.parentId === null)
-    const rows = new Map()
-    let cursor = 0
-    const assign = (node) => {
-      const kids = (children.get(node.id) ?? []).filter((kid) => kid.lane === laneIndex)
-      if (kids.length === 0) {
-        const row = cursor
-        cursor += 1
-        rows.set(node.id, row)
-        return row
-      }
-      let min = Infinity
-      let max = -Infinity
-      for (const kid of kids) {
-        const row = assign(kid)
-        if (row < min) min = row
-        if (row > max) max = row
-      }
-      const row = (min + max) / 2
-      rows.set(node.id, row)
-      return row
-    }
-    for (const root of roots) assign(root)
-    for (const node of laneNodes) {
-      if (rows.has(node.id)) continue
-      rows.set(node.id, cursor)
-      cursor += 1
-    }
-    const rowCount = Math.max(1, cursor)
-    const contentHeight = rowCount * TREE_ROW_STEP - (TREE_ROW_STEP - TREE_NODE_H)
-    const height = TREE_LANE_HEADER + contentHeight
-    laneBands.push({ ...lane, index: laneIndex, top, height })
-    for (const node of laneNodes) {
-      const row = rows.get(node.id) ?? 0
-      placed.push({
-        ...node,
-        laneIndex,
-        x: TREE_PAD + (node.depth + 1) * TREE_COL_STEP,
-        y: top + TREE_LANE_HEADER + row * TREE_ROW_STEP,
-      })
-    }
-    top += height + TREE_LANE_GAP
-  }
-  let maxDepth = 0
-  for (const node of placed) maxDepth = Math.max(maxDepth, node.depth)
-  const width = TREE_PAD * 2 + (maxDepth + 1) * TREE_COL_STEP + TREE_NODE_W
-  const height = Math.max(TREE_PAD * 2 + TREE_NODE_H, top - TREE_LANE_GAP + TREE_PAD)
-  const lastBand = laneBands[laneBands.length - 1]
-  const rootY =
-    lastBand === undefined
-      ? height / 2 - TREE_ROOT_H / 2
-      : (laneBands[0].top + lastBand.top + lastBand.height) / 2 - TREE_ROOT_H / 2
-  const root = {
-    id: '__root__',
-    x: TREE_PAD,
-    y: rootY,
-    width: TREE_NODE_W,
-    height: TREE_ROOT_H,
-  }
-  const placedById = new Map(placed.map((node) => [node.id, node]))
-  const annotated = placed.map((node) => {
-    const parent = node.parentId === null ? null : placedById.get(node.parentId) ?? null
-    return {
-      ...node,
-      width: TREE_NODE_W,
-      height: TREE_NODE_H,
-      unlocked: parent === null || parent.checked === true,
-      locked: parent !== null && parent.checked !== true && node.checked !== true,
-    }
-  })
-  const edges = []
-  for (const node of annotated) {
-    const parent = node.parentId === null ? null : placedById.get(node.parentId) ?? null
-    const fromX = parent === null ? root.x + root.width : parent.x + TREE_NODE_W
-    const fromY = parent === null ? root.y + root.height / 2 : parent.y + TREE_NODE_H / 2
-    edges.push({
-      id: `${parent === null ? '__root__' : parent.id}->${node.id}`,
-      laneIndex: node.laneIndex,
-      state: node.checked ? 'done' : node.locked ? 'locked' : 'open',
-      path: treeEdgePath(fromX, fromY, node.x, node.y + TREE_NODE_H / 2),
-    })
-  }
-  return { width, height, root, nodes: annotated, lanes: laneBands, edges }
-}
-
-function withToggledNode(doc, nodeId, checked) {
-  if (doc === null) return null
-  const nodes = doc.nodes.map((node) => (node.id === nodeId ? { ...node, checked } : node))
-  const lanes = doc.lanes.map((lane) => {
-    const own = nodes.filter((node) => node.lane === lane.index)
-    return {
-      ...lane,
-      completed: own.filter((node) => node.checked).length,
-      earned: own.reduce((sum, node) => sum + (node.checked ? node.points : 0), 0),
-    }
-  })
-  return {
-    ...doc,
-    nodes,
-    lanes,
-    checkedCount: nodes.filter((node) => node.checked).length,
-    earnedPoints: nodes.reduce((sum, node) => sum + (node.checked ? node.points : 0), 0),
-  }
-}
-
 export function __layoutSkillTree(doc) {
   return layoutSkillTree(doc)
 }
@@ -1292,6 +809,26 @@ function PlusGlyph({ size = 17 }) {
       strokeWidth: 1.9,
       strokeLinecap: 'round',
     }),
+  )
+}
+
+function AlertGlyph({ size = 28 }) {
+  return createElement(
+    'svg',
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.7,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+    },
+    createElement('circle', { cx: 12, cy: 12, r: 9 }),
+    createElement('path', { d: 'M12 8v5' }),
+    createElement('circle', { cx: 12, cy: 16.5, r: 0.7, fill: 'currentColor', stroke: 'none' }),
   )
 }
 
@@ -2101,7 +1638,6 @@ function WidgetLayer({ t, controller }) {
 
 function FloatingWidget({ t, onClose }) {
   const [bridge] = useState(() => new ChecklistBridge())
-  useEffect(() => () => bridge.dispose(), [bridge])
 
   const widgetRef = useRef(null)
   const dragRef = useRef(null)
@@ -2305,7 +1841,7 @@ function FloatingWidget({ t, onClose }) {
         'div',
         {
           ref: widgetRef,
-          className: `ots-widget${entering ? ' is-entering' : ''}${dragging ? ' is-dragging' : ''}${view === 'trees' ? ' is-wide' : ''}${minimized ? ' is-minimized' : ''}`,
+          className: `ots-widget${entering ? ' is-entering' : ''}${dragging ? ' is-dragging' : ''}${minimized ? ' is-minimized' : ''}`,
           style: {
             left: `${position.left}px`,
             top: `${position.top}px`,
@@ -2435,6 +1971,7 @@ function ChecklistApp({ bridge, onSummary }) {
   const [lastSync, setLastSync] = useState(0)
   const [now, setNow] = useState(() => Date.now())
   const [busy, setBusy] = useState(false)
+  const [rollingOver, setRollingOver] = useState(false)
   const busyRef = useRef(false)
   const [input, setInput] = useState('')
   const [createTitle, setCreateTitle] = useState('Daily')
@@ -2453,13 +1990,13 @@ function ChecklistApp({ bridge, onSummary }) {
   const inputRef = useRef(null)
   const todayRef = useRef(today)
 
-  const applyDoc = useCallback((next) => {
+  const applyDoc = useCallback((next, nextStatus = 'live') => {
     docRef.current = next
     setDoc(next)
     if (next !== null) {
       setMissing(false)
       setLastSync(Date.now())
-      setStatus('live')
+      if (nextStatus !== null) setStatus(nextStatus)
     }
   }, [])
 
@@ -2478,11 +2015,11 @@ function ChecklistApp({ bridge, onSummary }) {
   }, [t])
 
   const refreshDocument = useCallback(
-    async (silent = false) => {
+    async (silent = false, fromPoll = false) => {
       if (!vault || !activeFile) return null
       try {
         const next = await bridge.request('document', { root: vault, file: activeFile })
-        applyDoc(next)
+        applyDoc(next, fromPoll ? null : 'live')
         return next
       } catch (error) {
         const failure = asBridgeError(error)
@@ -2490,7 +2027,7 @@ function ChecklistApp({ bridge, onSummary }) {
           docRef.current = null
           setDoc(null)
           setMissing(true)
-          setStatus('live')
+          if (!fromPoll) setStatus('live')
           return null
         }
         if (!silent) showError(failure)
@@ -2549,7 +2086,6 @@ function ChecklistApp({ bridge, onSummary }) {
       return undefined
     }
     setVault(stored)
-    vaultStore.set(stored)
     void (async () => {
       try {
         const checked = await bridge.request('vault/check', { root: stored })
@@ -2631,14 +2167,14 @@ function ChecklistApp({ bridge, onSummary }) {
   // Polling is a safety net for a dropped SSE stream and for EventSource being
   // blocked by a host policy. The watcher still delivers the prompt update.
   useEffect(() => {
-    if (!bridgeReady || phase !== 'ready' || vault === '' || activeFile === null) return undefined
+    if (!bridgeReady || phase !== 'ready' || vault === '' || activeFile === null || status === 'live') return undefined
     const tick = () => {
       if (busyRef.current) return
-      void refreshDocument(true)
+      void refreshDocument(true, true)
     }
     const timer = setInterval(tick, POLL_MS)
     return () => clearInterval(timer)
-  }, [activeFile, bridgeReady, phase, refreshDocument, vault])
+  }, [activeFile, bridgeReady, phase, refreshDocument, status, vault])
 
   // While today's file is absent, keep checking the folder so an external agent
   // (or Obsidian sync) creating it makes the widget pick it up without a click.
@@ -2905,6 +2441,7 @@ function ChecklistApp({ bridge, onSummary }) {
     const sourceFile = current.file
     busyRef.current = true
     setBusy(true)
+    setRollingOver(true)
     try {
       const result = await bridge.request('task/rollover', {
         root: vault,
@@ -2940,6 +2477,7 @@ function ChecklistApp({ bridge, onSummary }) {
     } finally {
       busyRef.current = false
       setBusy(false)
+      setRollingOver(false)
     }
   }
 
@@ -2955,7 +2493,7 @@ function ChecklistApp({ bridge, onSummary }) {
   }
 
   const fileIndex = files.findIndex((file) => file.file === activeFile)
-  const olderFile = fileIndex >= 0 ? files[fileIndex + 1] : activeFile === null ? undefined : files[0]
+  const olderFile = fileIndex >= 0 ? files[fileIndex + 1] : files[0]
   const newerFile = fileIndex > 0 ? files[fileIndex - 1] : null
   const total = doc?.tasks.length ?? 0
   const completed = doc?.checkedCount ?? 0
@@ -3102,13 +2640,6 @@ function ChecklistApp({ bridge, onSummary }) {
               label: `${shortDate(file.date)} · ${file.title}`,
             })),
             onChange: (value) => {
-              if (value === '') {
-                setActiveFile(null)
-                setMissing(true)
-                docRef.current = null
-                setDoc(null)
-                return
-              }
               setActiveFile(value)
             },
           }),
@@ -3228,7 +2759,7 @@ function ChecklistApp({ bridge, onSummary }) {
             },
           },
           createElement(RolloverGlyph, { size: 13 }),
-          createElement('span', { className: 'ots-rollover-label' }, busy ? t('rollingOver') : t('rollover')),
+          createElement('span', { className: 'ots-rollover-label' }, rollingOver ? t('rollingOver') : t('rollover')),
           incomplete > 0
             ? createElement('span', { className: 'ots-rollover-count' }, String(incomplete))
             : null,
@@ -3441,7 +2972,7 @@ function MissingState({ t, onToday, onCreate }) {
   return createElement(
     'div',
     { className: 'ots-state' },
-    createElement('div', { className: 'ots-state-icon ots-state-icon-warn' }, createElement(TrashGlyph, { size: 28 })),
+    createElement('div', { className: 'ots-state-icon ots-state-icon-warn' }, createElement(AlertGlyph, { size: 28 })),
     createElement('h2', { className: 'ots-state-title' }, t('missingTitle')),
     createElement('p', { className: 'ots-state-copy' }, t('missingBody')),
     createElement(
@@ -3464,7 +2995,7 @@ function BridgeState({ t, error, onRetry }) {
       createElement(
         'div',
         { className: 'ots-setup-logo' },
-        failed ? createElement(TrashGlyph, { size: 28 }) : createElement(ChecklistGlyph, { size: 28 }),
+        failed ? createElement(AlertGlyph, { size: 28 }) : createElement(ChecklistGlyph, { size: 28 }),
       ),
       createElement('div', { className: 'ots-setup-eyebrow' }, t('widget')),
       createElement('h1', { className: 'ots-setup-title' }, failed ? t('bridgeFailed') : t('bridgePreparing')),
@@ -3755,7 +3286,8 @@ export function __renderSkillTreeCanvas(doc) {
   })
 }
 
-function SkillTreeApp({ bridge, active, onOpenChecklist }) {  const t = useT()
+function SkillTreeApp({ bridge, active, onOpenChecklist }) {
+  const t = useT()
   const vault = useSyncExternalStore(
     vaultStore.subscribe,
     vaultStore.getSnapshot,
@@ -3776,12 +3308,12 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {  const t = useT()
   const loadedFor = useRef(null)
   const canvasRef = useRef(null)
 
-  const applyDoc = useCallback((next) => {
+  const applyDoc = useCallback((next, nextStatus = 'live') => {
     docRef.current = next
     setDoc(next)
     if (next !== null) {
       setLastSync(Date.now())
-      setStatus('live')
+      if (nextStatus !== null) setStatus(nextStatus)
     }
   }, [])
 
@@ -3796,11 +3328,11 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {  const t = useT()
   )
 
   const refreshTree = useCallback(
-    async (silent = false) => {
+    async (silent = false, fromPoll = false) => {
       if (vault === '' || activeFile === null) return null
       try {
         const next = await bridge.request('tree/document', { root: vault, file: activeFile })
-        applyDoc(next)
+        applyDoc(next, fromPoll ? null : 'live')
         return next
       } catch (error) {
         const failure = asBridgeError(error)
@@ -3893,7 +3425,7 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {  const t = useT()
   // The tree document stream stays connected while the view is hidden, so
   // switching back is instant and Obsidian edits keep arriving.
   useEffect(() => {
-    if (phase !== 'ready' || vault === '' || activeFile === null) return undefined
+    if (phase !== 'ready' || vault === '' || activeFile === null || loadedFor.current !== vault) return undefined
     let disposed = false
     let unsubscribe = () => {}
     setStatus('connecting')
@@ -3939,14 +3471,14 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {  const t = useT()
 
   // Polling safety net when the live stream is unavailable.
   useEffect(() => {
-    if (phase !== 'ready' || vault === '' || activeFile === null) return undefined
+    if (!active || phase !== 'ready' || vault === '' || activeFile === null || status === 'live') return undefined
     const timer = setInterval(() => {
       if (busyRef.current) return
-      void refreshTree(true)
+      void refreshTree(true, true)
       void refreshTreeList()
     }, POLL_MS)
     return () => clearInterval(timer)
-  }, [activeFile, phase, refreshTree, refreshTreeList, vault])
+  }, [active, activeFile, phase, refreshTree, refreshTreeList, status, vault])
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 15_000)
@@ -4022,7 +3554,7 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {  const t = useT()
       'section',
       { className: 'ots-tree-app' },
       createElement(TreeState, {
-        icon: createElement(TrashGlyph, { size: 28 }),
+        icon: createElement(AlertGlyph, { size: 28 }),
         eyebrow: t('navTrees'),
         title: t('treeLoadError'),
         body: '',
@@ -4076,7 +3608,7 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {  const t = useT()
     )
   }
 
-  const layout = layoutSkillTree(doc)
+  const layout = useMemo(() => layoutSkillTree(doc), [doc])
   const earned = doc.earnedPoints
   const total = doc.totalPoints
   const rank = rankFor(earned)
@@ -4087,7 +3619,7 @@ function SkillTreeApp({ bridge, active, onOpenChecklist }) {  const t = useT()
       ? t('live')
       : status === 'polling'
         ? t('polling')
-        : status === 'offline'
+        : status === 'offline' || status === 'error'
           ? t('offline')
           : t('syncing')
 
@@ -4262,1318 +3794,3 @@ export function apply(ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// Styles
-// ---------------------------------------------------------------------------
-
-const CSS = String.raw`
-.ots-widget {
-  --ots-bg: #080b10;
-  --ots-surface: #10151d;
-  --ots-surface-2: #151c26;
-  --ots-surface-3: #1a2330;
-  --ots-line: rgba(160, 184, 214, 0.13);
-  --ots-line-strong: rgba(160, 184, 214, 0.22);
-  --ots-text: #edf2fa;
-  --ots-muted: #8b99ad;
-  --ots-faint: #617084;
-  --ots-accent: #7ee0bd;
-  --ots-accent-2: #79a8ff;
-  --ots-danger: #ff7c8a;
-  --ots-warn: #efc06e;
-  --ots-radius: 14px;
-  position: fixed;
-  z-index: 2147483000;
-  display: flex;
-  flex-direction: column;
-  width: 434px;
-  height: min(784px, calc(100dvh - var(--ots-top-inset, 8px) - 8px));
-  min-height: min(340px, calc(100dvh - var(--ots-top-inset, 8px) - 8px));
-  overflow: hidden;
-  border: 0;
-  border-radius: 18px;
-  background: var(--ots-bg);
-  color: var(--ots-text);
-  font-family: Inter, "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: 13px;
-  line-height: 1.45;
-  box-shadow: 0 30px 90px rgba(0, 0, 0, 0.66), 0 6px 18px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(160, 184, 214, 0.07);
-  -webkit-font-smoothing: antialiased;
-  pointer-events: auto;
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
-  animation: none;
-  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-/* The entrance animation is a one-shot class removed on animationend. It is
-   deliberately never toggled by drag state: re-adding an animation rule while
-   releasing the pointer replayed the fall-in and made the card flicker. */
-.ots-widget.is-entering { animation: ots-widget-in 170ms cubic-bezier(0.22, 1, 0.36, 1); }
-/* The Windows shell's caption strip is a native drag region above the page:
-   anything under it never receives pointer input. Opt the whole card out so a
-   widget overlapping the strip still handles clicks, focus and typing. */
-.ots-widget,
-.ots-widget * {
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
-}
-.ots-widget *, .ots-widget *::before, .ots-widget *::after { box-sizing: border-box; }
-.ots-widget button, .ots-widget input, .ots-widget select { font: inherit; }
-.ots-widget button { -webkit-tap-highlight-color: transparent; }
-.ots-widget :focus-visible { outline: 2px solid rgba(126, 224, 189, 0.55); outline-offset: 2px; }
-.ots-widget ::selection { background: rgba(126, 224, 189, 0.24); }
-.ots-widget-chrome {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 35px;
-  padding: 0 5px 0 11px;
-  border-bottom: 1px solid var(--ots-line);
-  background: linear-gradient(180deg, rgba(21, 28, 38, 0.94), rgba(12, 16, 22, 0.9));
-  color: var(--ots-faint);
-  cursor: grab;
-  touch-action: none;
-  user-select: none;
-  outline: none;
-}
-.ots-widget-chrome:focus-visible { box-shadow: inset 0 0 0 1px rgba(126, 224, 189, 0.55); }
-.ots-widget.is-dragging .ots-widget-chrome { cursor: grabbing; }
-.ots-widget-grip { display: inline-flex; color: var(--ots-faint); opacity: 0.8; }
-.ots-widget-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 9.5px;
-  font-weight: 700;
-  letter-spacing: 0.13em;
-  text-transform: uppercase;
-  color: var(--ots-faint);
-}
-.ots-widget-close {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  flex: 0 0 auto;
-  padding: 0;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--ots-muted);
-  font-size: 16px;
-  line-height: 1;
-  cursor: pointer;
-}
-.ots-widget-close:hover { background: rgba(255, 124, 138, 0.12); color: var(--ots-danger); }
-.ots-widget-minimize {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  flex: 0 0 auto;
-  padding: 0;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--ots-muted);
-  cursor: pointer;
-}
-.ots-widget-minimize:hover { background: rgba(160, 184, 214, 0.1); color: var(--ots-text); }
-.ots-widget-mini-stats {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 0 0 auto;
-  color: var(--ots-muted);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-.ots-widget-mini-count { color: var(--ots-text); font-weight: 650; }
-.ots-widget.is-minimized {
-  height: auto;
-  min-height: 0;
-  max-height: none;
-  animation: none;
-}
-.ots-widget.is-minimized .ots-widget-main { display: none; }
-.ots-widget.is-minimized .ots-widget-chrome {
-  height: 38px;
-  border-bottom: 0;
-  border-radius: 18px;
-  padding: 0 6px 0 12px;
-}
-.ots-widget.is-minimized .ots-widget-title { color: var(--ots-text); font-size: 10px; }
-.ots-widget.is-minimized .ots-widget-grip { opacity: 0.55; }
-.ots-widget-main {
-  display: flex;
-  flex: 1 1 auto;
-  min-height: 0;
-  pointer-events: auto;
-}
-.ots-widget-body {
-  position: relative;
-  display: flex;
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-  pointer-events: auto;
-}
-.ots-view {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-.ots-view[data-active="false"] { display: none; }
-.ots-view > .ots-app,
-.ots-view > .ots-setup,
-.ots-view > .ots-tree-app {
-  flex: 1 1 auto;
-  width: 100%;
-  max-width: none;
-  height: 100%;
-  margin: 0;
-  border: 0;
-  border-radius: 0;
-  box-shadow: none;
-}
-/* Slim view rail */
-.ots-rail {
-  flex: 0 0 46px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-  padding: 10px 0 9px;
-  background: linear-gradient(180deg, rgba(18, 24, 33, 0.98), rgba(9, 13, 19, 0.99));
-  box-shadow: inset -1px 0 0 rgba(160, 184, 214, 0.06);
-  user-select: none;
-}
-.ots-rail-button {
-  position: relative;
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  flex: 0 0 auto;
-  padding: 0;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--ots-faint);
-  cursor: pointer;
-  transition: background 130ms ease, color 130ms ease, transform 130ms ease;
-}
-.ots-rail-button:hover { background: rgba(160, 184, 214, 0.08); color: var(--ots-text); }
-.ots-rail-button:active { transform: scale(0.94); }
-.ots-rail-button.is-active {
-  background: linear-gradient(145deg, rgba(126, 224, 189, 0.17), rgba(121, 168, 255, 0.07));
-  color: var(--ots-accent);
-  box-shadow: inset 0 0 0 1px rgba(126, 224, 189, 0.2);
-}
-.ots-rail-button.is-active::before {
-  content: "";
-  position: absolute;
-  left: -4px;
-  top: 8px;
-  bottom: 8px;
-  width: 2px;
-  border-radius: 2px;
-  background: var(--ots-accent);
-  box-shadow: 0 0 10px rgba(126, 224, 189, 0.7);
-}
-.ots-rail-spacer { flex: 1 1 auto; }
-.ots-rail-mark {
-  width: 16px;
-  height: 2px;
-  border-radius: 2px;
-  background: linear-gradient(90deg, transparent, rgba(160, 184, 214, 0.22), transparent);
-}
-/* One scrollbar language for every pane, dropdown and canvas. */
-.ots-widget, .ots-widget * {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(160, 184, 214, 0.22) transparent;
-}
-.ots-widget ::-webkit-scrollbar { width: 8px; height: 8px; }
-.ots-widget ::-webkit-scrollbar-track { background: transparent; }
-.ots-widget ::-webkit-scrollbar-thumb {
-  background: rgba(160, 184, 214, 0.16);
-  border: 2px solid transparent;
-  border-radius: 99px;
-  background-clip: padding-box;
-}
-.ots-widget ::-webkit-scrollbar-thumb:hover {
-  background: rgba(160, 184, 214, 0.3);
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
-.ots-widget ::-webkit-scrollbar-corner { background: transparent; }
-.ots-app {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  width: 100%;
-  max-width: 520px;
-  height: 100dvh;
-  min-height: 0;
-  background: var(--ots-bg);
-  overflow: hidden;
-}
-.ots-header {
-  flex: 0 0 auto;
-  padding: 15px 16px 10px;
-  border-bottom: 1px solid var(--ots-line);
-  background: linear-gradient(180deg, rgba(21, 28, 38, 0.78) 0%, rgba(10, 14, 20, 0.4) 100%);
-}
-.ots-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.ots-brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
-.ots-brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 31px;
-  height: 31px;
-  flex: 0 0 auto;
-  border: 1px solid rgba(126, 224, 189, 0.28);
-  border-radius: 10px;
-  color: var(--ots-accent);
-  background: linear-gradient(145deg, rgba(126, 224, 189, 0.15), rgba(121, 168, 255, 0.06));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
-}
-.ots-brand-copy { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
-.ots-eyebrow {
-  font-size: 9.5px;
-  font-weight: 700;
-  letter-spacing: 0.13em;
-  text-transform: uppercase;
-  color: var(--ots-faint);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ots-status { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--ots-muted); }
-.ots-status-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--ots-muted);
-  box-shadow: 0 0 0 3px rgba(139, 153, 173, 0.08);
-}
-.ots-status-live .ots-status-dot { background: var(--ots-accent); box-shadow: 0 0 0 3px rgba(126, 224, 189, 0.1); animation: ots-pulse 2.4s ease-in-out infinite; }
-.ots-status-polling .ots-status-dot { background: var(--ots-warn); box-shadow: 0 0 0 3px rgba(239, 192, 110, 0.1); }
-.ots-status-offline .ots-status-dot { background: var(--ots-danger); box-shadow: 0 0 0 3px rgba(255, 124, 138, 0.1); }
-.ots-toolbar { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
-.ots-icon-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  padding: 0;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--ots-muted);
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
-}
-.ots-icon-button:hover { background: rgba(160, 184, 214, 0.1); color: var(--ots-text); }
-.ots-icon-button:disabled { opacity: 0.25; cursor: default; }
-.ots-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-top: 16px; }
-.ots-heading-copy { min-width: 0; }
-.ots-date {
-  font-size: 10.5px;
-  font-weight: 650;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--ots-accent);
-}
-.ots-title {
-  margin: 3px 0 0;
-  font-size: 25px;
-  line-height: 1.16;
-  font-weight: 700;
-  letter-spacing: -0.035em;
-  color: var(--ots-text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ots-subtitle { margin: 5px 0 0; color: var(--ots-muted); font-size: 11.5px; }
-.ots-ring { position: relative; width: 48px; height: 48px; flex: 0 0 auto; display: grid; place-items: center; }
-.ots-ring svg { position: absolute; inset: 0; transform: rotate(-90deg); }
-.ots-ring-track { fill: none; stroke: rgba(160, 184, 214, 0.12); stroke-width: 3.4; }
-.ots-ring-fill { fill: none; stroke: var(--ots-accent); stroke-width: 3.4; stroke-linecap: round; transition: stroke-dashoffset 380ms ease; }
-.ots-ring-label { font-size: 9.5px; font-weight: 700; color: var(--ots-text); font-variant-numeric: tabular-nums; }
-.ots-progress-track { height: 3px; margin-top: 14px; overflow: hidden; border-radius: 999px; background: rgba(160, 184, 214, 0.1); }
-.ots-progress-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--ots-accent-2), var(--ots-accent)); transition: width 380ms cubic-bezier(0.22, 1, 0.36, 1); }
-.ots-ring.is-complete .ots-ring-fill { stroke: var(--ots-warn); filter: drop-shadow(0 0 5px rgba(239, 192, 110, 0.45)); }
-.ots-ring-compact { width: 28px; height: 28px; }
-/* Focus timer: one quiet row, editable time, three explicit controls. */
-.ots-focus {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 40px;
-  margin-top: 10px;
-  padding: 5px 7px 5px 10px;
-  border-radius: 11px;
-  background: var(--ots-surface-2);
-  box-shadow: inset 0 0 0 1px rgba(160, 184, 214, 0.09);
-  transition: box-shadow 150ms ease, background 150ms ease;
-}
-.ots-focus.is-running {
-  background: linear-gradient(90deg, rgba(126, 224, 189, 0.08), var(--ots-surface-2) 58%);
-  box-shadow: inset 0 0 0 1px rgba(126, 224, 189, 0.34);
-}
-.ots-focus.is-finished { box-shadow: inset 0 0 0 1px rgba(239, 192, 110, 0.34); }
-.ots-focus-icon { display: flex; flex: 0 0 auto; color: var(--ots-faint); }
-.ots-focus.is-running .ots-focus-icon { color: var(--ots-accent); }
-.ots-focus.is-finished .ots-focus-icon { color: var(--ots-warn); }
-.ots-focus-copy { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
-.ots-focus-label {
-  font-size: 8.5px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-  line-height: 1.25;
-  text-transform: uppercase;
-  color: var(--ots-faint);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ots-focus-time {
-  width: fit-content;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--ots-text);
-  font-size: 15px;
-  font-weight: 700;
-  line-height: 1.15;
-  letter-spacing: 0.015em;
-  font-variant-numeric: tabular-nums;
-  text-align: left;
-  cursor: text;
-  transition: color 120ms ease;
-}
-.ots-focus-time:hover { color: var(--ots-accent); }
-.ots-focus.is-running .ots-focus-time { color: var(--ots-accent); }
-.ots-focus.is-finished .ots-focus-time { color: var(--ots-warn); }
-.ots-focus.is-invalid .ots-focus-time {
-  color: var(--ots-danger);
-  animation: ots-error-flash 900ms ease-out;
-}
-.ots-focus-input {
-  width: 92px;
-  height: 21px;
-  padding: 0 4px;
-  border: 0;
-  border-radius: 5px;
-  outline: 0;
-  background: rgba(8, 11, 16, 0.65);
-  color: var(--ots-text);
-  font-size: 14px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  box-shadow: inset 0 0 0 1px rgba(126, 224, 189, 0.55);
-}
-.ots-focus-input[aria-invalid="true"] {
-  color: var(--ots-danger);
-  box-shadow: inset 0 0 0 1px rgba(255, 124, 138, 0.7);
-}
-.ots-focus-actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
-.ots-focus-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  height: 24px;
-  padding: 0 6px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--ots-muted);
-  font-size: 9.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease, opacity 120ms ease;
-}
-.ots-focus-btn:hover:not(:disabled) { background: rgba(160, 184, 214, 0.1); color: var(--ots-text); }
-.ots-focus-btn.is-primary { background: rgba(126, 224, 189, 0.14); color: var(--ots-accent); }
-.ots-focus-btn.is-primary:hover:not(:disabled) { background: rgba(126, 224, 189, 0.22); }
-.ots-focus-btn:disabled { opacity: 0.3; cursor: default; }
-.ots-sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-.ots-picker-row { display: flex; align-items: center; gap: 4px; margin-top: 11px; }
-.ots-picker-select { flex: 1 1 auto; min-width: 0; }
-.ots-picker-select .ots-dd { height: 32px; background: var(--ots-surface-2); }
-.ots-chevron { width: 27px; height: 27px; flex: 0 0 auto; }
-/* Custom listbox: the native select popup cannot follow this palette. */
-.ots-dd-wrap { position: relative; min-width: 0; }
-.ots-dd {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  width: 100%;
-  height: 32px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: 9px;
-  background: rgba(21, 28, 38, 0.9);
-  color: var(--ots-text);
-  font-size: 11.5px;
-  text-align: left;
-  cursor: pointer;
-  transition: background 120ms ease, box-shadow 120ms ease;
-}
-.ots-dd:hover { background: var(--ots-surface-3); }
-.ots-dd[aria-expanded="true"] {
-  background: var(--ots-surface-3);
-  box-shadow: inset 0 0 0 1px rgba(126, 224, 189, 0.45);
-}
-.ots-dd:disabled { opacity: 0.4; cursor: default; }
-.ots-dd-icon { display: flex; flex: 0 0 auto; color: var(--ots-faint); }
-.ots-dd-label {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ots-dd-caret { display: flex; flex: 0 0 auto; color: var(--ots-faint); transition: transform 150ms ease; }
-.ots-dd[aria-expanded="true"] .ots-dd-caret { transform: rotate(180deg); }
-.ots-dd-menu {
-  position: absolute;
-  z-index: 40;
-  top: calc(100% + 6px);
-  left: 0;
-  right: 0;
-  max-height: 268px;
-  overflow-y: auto;
-  padding: 5px;
-  border: 0;
-  border-radius: 12px;
-  background: #121821;
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.62), inset 0 0 0 1px rgba(160, 184, 214, 0.1);
-  animation: ots-menu-in 130ms ease-out;
-}
-.ots-dd-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 30px;
-  padding: 6px 9px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--ots-muted);
-  font-size: 11.5px;
-  text-align: left;
-  cursor: pointer;
-}
-.ots-dd-item[data-ots-active="true"], .ots-dd-item:hover {
-  background: rgba(160, 184, 214, 0.09);
-  color: var(--ots-text);
-  outline: none;
-}
-.ots-dd-item.is-selected { color: var(--ots-accent); }
-.ots-dd-item-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ots-dd-item-hint { flex: 0 0 auto; color: var(--ots-faint); font-size: 10px; font-variant-numeric: tabular-nums; }
-.ots-dd-item-check { display: flex; flex: 0 0 auto; color: var(--ots-accent); }
-.ots-dd-empty { padding: 10px; color: var(--ots-faint); font-size: 11px; text-align: center; }
-.ots-body {
-  position: relative;
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding: 8px 10px 14px;
-}
-.ots-list { display: flex; flex-direction: column; gap: 2px; padding-top: 4px; }
-.ots-section {
-  margin: 12px 7px 5px;
-  font-size: 9.5px;
-  font-weight: 700;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--ots-faint);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ots-task {
-  position: relative;
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  padding: 10px 7px 10px 3px;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
-  transition: background 130ms ease, opacity 160ms ease, box-shadow 130ms ease;
-}
-.ots-task:hover { background: rgba(255, 255, 255, 0.035); }
-.ots-task.is-checked { opacity: 0.58; }
-.ots-task.is-dragging { opacity: 0.3; }
-.ots-task.is-drop-target { box-shadow: inset 0 1px 0 var(--ots-accent); }
-.ots-grip {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 12px;
-  height: 24px;
-  margin-top: 1px;
-  flex: 0 0 auto;
-  color: var(--ots-faint);
-  opacity: 0;
-  cursor: grab;
-  transition: opacity 120ms ease;
-}
-.ots-task:hover .ots-grip { opacity: 0.55; }
-.ots-task:active .ots-grip { cursor: grabbing; }
-.ots-checkbox {
-  position: relative;
-  display: grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  margin-top: 0;
-  flex: 0 0 auto;
-  padding: 0;
-  border: 1.5px solid rgba(160, 184, 214, 0.36);
-  border-radius: 7px;
-  background: rgba(8, 11, 16, 0.25);
-  color: transparent;
-  cursor: pointer;
-  transition: border-color 160ms ease, background 160ms ease, transform 120ms ease;
-}
-.ots-checkbox:hover { border-color: var(--ots-accent); }
-.ots-checkbox:active { transform: scale(0.92); }
-.ots-task.is-checked .ots-checkbox { border-color: var(--ots-accent); background: var(--ots-accent); color: #07130f; }
-.ots-check-path {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2.4;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-dasharray: 22;
-  stroke-dashoffset: 22;
-  transition: stroke-dashoffset 220ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-.ots-task.is-checked .ots-check-path { stroke-dashoffset: 0; }
-.ots-task-copy { flex: 1 1 auto; min-width: 0; padding-top: 1px; }
-.ots-task-text {
-  position: relative;
-  display: inline;
-  color: var(--ots-text);
-  font-size: 13px;
-  line-height: 1.55;
-  overflow-wrap: anywhere;
-  transition: color 240ms ease, opacity 240ms ease;
-}
-.ots-task-text::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 54%;
-  width: 0;
-  height: 1px;
-  background: currentColor;
-  opacity: 0.75;
-  transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-.ots-task.is-checked .ots-task-text { color: var(--ots-muted); }
-.ots-task.is-checked .ots-task-text::after { width: 100%; }
-.ots-task-text strong { font-weight: 700; color: #fff; }
-.ots-task-text code {
-  padding: 1px 4px;
-  border: 1px solid var(--ots-line);
-  border-radius: 5px;
-  background: rgba(160, 184, 214, 0.08);
-  font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
-  font-size: 11.5px;
-}
-.ots-task-text mark { padding: 0 2px; border-radius: 3px; background: rgba(239, 192, 110, 0.2); color: #ffe3a8; }
-.ots-wikilink { color: var(--ots-accent-2); }
-/* Obsidian tags become small pills so they are scannable without losing text. */
-.ots-task-text .ots-tag,
-.ots-inline .ots-tag {
-  display: inline-block;
-  margin: 0 1px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(121, 168, 255, 0.14);
-  color: #a9c6ff;
-  box-shadow: inset 0 0 0 1px rgba(121, 168, 255, 0.18);
-  font-size: 10.5px;
-  font-weight: 650;
-  line-height: 1.45;
-  letter-spacing: 0;
-  vertical-align: baseline;
-}
-.ots-task-text .ots-tag[data-tone="1"],
-.ots-inline .ots-tag[data-tone="1"] {
-  background: rgba(126, 224, 189, 0.13);
-  color: #9ff0d3;
-  box-shadow: inset 0 0 0 1px rgba(126, 224, 189, 0.18);
-}
-.ots-task-text .ots-tag[data-tone="2"],
-.ots-inline .ots-tag[data-tone="2"] {
-  background: rgba(199, 155, 255, 0.13);
-  color: #d8bdff;
-  box-shadow: inset 0 0 0 1px rgba(199, 155, 255, 0.18);
-}
-.ots-task-text .ots-tag[data-tone="3"],
-.ots-inline .ots-tag[data-tone="3"] {
-  background: rgba(239, 192, 110, 0.13);
-  color: #ffd99a;
-  box-shadow: inset 0 0 0 1px rgba(239, 192, 110, 0.18);
-}
-.ots-task.is-checked .ots-tag { opacity: 0.55; }
-.ots-delete {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  margin-top: 0;
-  flex: 0 0 auto;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--ots-faint);
-  opacity: 0;
-  cursor: pointer;
-  transition: opacity 120ms ease, color 120ms ease, background 120ms ease;
-}
-.ots-task:hover .ots-delete, .ots-delete:focus-visible { opacity: 1; }
-.ots-delete:hover { color: var(--ots-danger); background: rgba(255, 124, 138, 0.1); }
-.ots-delete:disabled { cursor: default; }
-.ots-empty-tasks { padding: 44px 18px; text-align: center; color: var(--ots-faint); font-size: 12px; }
-.ots-busy-bar {
-  position: absolute;
-  top: 0;
-  left: 0;
-  height: 2px;
-  width: 100%;
-  overflow: hidden;
-  background: rgba(126, 224, 189, 0.12);
-}
-.ots-busy-bar::after {
-  content: "";
-  display: block;
-  width: 40%;
-  height: 100%;
-  background: var(--ots-accent);
-  animation: ots-slide 1.1s ease-in-out infinite;
-}
-.ots-footer {
-  flex: 0 0 auto;
-  padding: 8px 13px 12px;
-  border-top: 1px solid var(--ots-line);
-  background: linear-gradient(180deg, rgba(10, 14, 20, 0.55), rgba(8, 11, 16, 0.98));
-}
-.ots-status-line { display: flex; align-items: center; gap: 5px; min-width: 0; padding: 0 3px 7px; color: var(--ots-faint); font-size: 9.5px; }
-.ots-status-line .ots-status-dot { background: var(--ots-accent); box-shadow: none; }
-.ots-status-line.ots-status-polling .ots-status-dot { background: var(--ots-warn); }
-.ots-status-line.ots-status-offline .ots-status-dot { background: var(--ots-danger); }
-.ots-status-sep { opacity: 0.5; }
-.ots-file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: auto; opacity: 0.7; }
-.ots-rollover-row { display: flex; padding: 0 3px 7px; }
-.ots-rollover {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  height: 30px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: 8px;
-  background: rgba(121, 168, 255, 0.07);
-  color: var(--ots-muted);
-  font-size: 10.5px;
-  font-weight: 600;
-  text-align: left;
-  cursor: pointer;
-  transition: background 130ms ease, color 130ms ease, opacity 130ms ease;
-}
-.ots-rollover:hover:not(:disabled) { background: rgba(121, 168, 255, 0.14); color: var(--ots-text); }
-.ots-rollover:disabled { opacity: 0.35; cursor: default; }
-.ots-rollover svg { flex: 0 0 auto; }
-.ots-rollover-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ots-rollover-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  flex: 0 0 auto;
-  border-radius: 999px;
-  background: rgba(121, 168, 255, 0.18);
-  color: #a9c6ff;
-  font-size: 9.5px;
-  font-variant-numeric: tabular-nums;
-}
-.ots-composer {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 46px;
-  padding: 0 6px 0 12px;
-  border: 0;
-  border-radius: 13px;
-  background: var(--ots-surface-2);
-  box-shadow: inset 0 0 0 1px rgba(160, 184, 214, 0.1);
-  transition: box-shadow 150ms ease, background 150ms ease;
-}
-.ots-composer:focus-within {
-  background: var(--ots-surface-3);
-  box-shadow: inset 0 0 0 1px rgba(126, 224, 189, 0.55), 0 0 0 3px rgba(126, 224, 189, 0.07);
-}
-.ots-composer-plus { color: var(--ots-faint); display: flex; }
-.ots-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 100%;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  color: var(--ots-text);
-  font-size: 12.5px;
-}
-.ots-input::placeholder { color: var(--ots-faint); }
-.ots-send {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  flex: 0 0 auto;
-  border: 0;
-  border-radius: 9px;
-  background: var(--ots-accent);
-  color: #07130f;
-  cursor: pointer;
-  transition: transform 120ms ease, opacity 120ms ease;
-}
-.ots-send:hover:not(:disabled) { transform: translateY(-1px); }
-.ots-send:disabled { opacity: 0.2; cursor: default; }
-.ots-state {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  min-height: 100%;
-  padding: 24px 18px 30px;
-  text-align: center;
-}
-.ots-state-icon {
-  display: grid;
-  place-items: center;
-  width: 72px;
-  height: 72px;
-  margin-bottom: 16px;
-  border: 0;
-  border-radius: 22px;
-  color: var(--ots-accent);
-  background: radial-gradient(circle at 30% 20%, rgba(126, 224, 189, 0.18), rgba(21, 28, 38, 0.5));
-  box-shadow: inset 0 0 0 1px rgba(160, 184, 214, 0.16);
-}
-.ots-state-icon-warn { color: var(--ots-warn); background: radial-gradient(circle at 30% 20%, rgba(239, 192, 110, 0.16), rgba(21, 28, 38, 0.5)); }
-.ots-state-date { font-size: 10px; font-weight: 700; letter-spacing: 0.11em; text-transform: uppercase; color: var(--ots-accent); }
-.ots-state-title { margin: 6px 0 0; font-size: 19px; font-weight: 680; letter-spacing: -0.02em; }
-.ots-state-copy { max-width: 310px; margin: 7px 0 18px; color: var(--ots-muted); font-size: 11.5px; line-height: 1.6; }
-.ots-create-row { display: flex; align-items: center; gap: 7px; width: min(100%, 330px); }
-.ots-create-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 36px;
-  padding: 0 11px;
-  border: 0;
-  border-radius: 9px;
-  outline: 0;
-  background: var(--ots-surface-2);
-  box-shadow: inset 0 0 0 1px rgba(160, 184, 214, 0.1);
-  color: var(--ots-text);
-  font-size: 12px;
-}
-.ots-create-input:focus {
-  box-shadow: inset 0 0 0 1px rgba(126, 224, 189, 0.5), 0 0 0 3px rgba(126, 224, 189, 0.07);
-}
-.ots-primary, .ots-secondary {
-  height: 36px;
-  padding: 0 14px;
-  border: 0;
-  border-radius: 9px;
-  font-size: 11.5px;
-  font-weight: 650;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: transform 120ms ease, opacity 120ms ease, background 120ms ease;
-}
-.ots-primary { background: var(--ots-accent); color: #07130f; box-shadow: 0 6px 18px rgba(126, 224, 189, 0.16); }
-.ots-primary:hover:not(:disabled) { transform: translateY(-1px); }
-.ots-primary:disabled { opacity: 0.35; cursor: default; }
-.ots-secondary { background: var(--ots-surface-2); color: var(--ots-text); box-shadow: inset 0 0 0 1px rgba(160, 184, 214, 0.1); }
-.ots-secondary:hover:not(:disabled) { background: var(--ots-surface-3); }
-.ots-state-hint { margin: 10px 0 0; color: var(--ots-faint); font-size: 10px; line-height: 1.5; }
-.ots-state-actions { display: flex; gap: 8px; }
-.ots-skeleton { display: flex; flex-direction: column; gap: 7px; padding: 12px 5px; }
-.ots-skeleton-row { display: flex; align-items: center; gap: 12px; padding: 10px 6px; }
-.ots-skeleton-box { width: 21px; height: 21px; flex: 0 0 auto; border-radius: 7px; background: rgba(160, 184, 214, 0.09); animation: ots-shimmer 1.3s ease-in-out infinite; }
-.ots-skeleton-line { height: 9px; border-radius: 99px; background: rgba(160, 184, 214, 0.08); animation: ots-shimmer 1.3s ease-in-out infinite; }
-.ots-toast {
-  position: absolute;
-  left: 13px;
-  right: 13px;
-  bottom: 84px;
-  z-index: 5;
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 10px 10px 13px;
-  border: 0;
-  border-radius: 10px;
-  background: rgba(21, 28, 38, 0.97);
-  color: var(--ots-text);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(160, 184, 214, 0.14);
-  font-size: 11px;
-  line-height: 1.45;
-  animation: ots-toast-in 180ms ease-out;
-}
-.ots-toast span { flex: 1 1 auto; }
-.ots-toast-error { box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 124, 138, 0.32); }
-.ots-toast-success { box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(126, 224, 189, 0.3); }
-.ots-toast-close { border: 0; background: transparent; color: var(--ots-muted); cursor: pointer; font-size: 15px; line-height: 1; padding: 0 2px; }
-.ots-sheet-backdrop {
-  position: absolute;
-  inset: 0;
-  z-index: 9;
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
-  padding: 12px;
-  background: rgba(2, 4, 8, 0.6);
-  backdrop-filter: blur(3px);
-  animation: ots-fade-in 140ms ease-out;
-}
-.ots-sheet {
-  width: 100%;
-  max-width: 420px;
-  padding: 15px;
-  border: 0;
-  border-radius: 16px;
-  background: var(--ots-surface);
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(160, 184, 214, 0.12);
-  animation: ots-sheet-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-.ots-sheet-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.ots-sheet-header h2 { margin: 0; font-size: 15px; font-weight: 680; letter-spacing: -0.02em; }
-.ots-sheet-copy { margin: 7px 0 14px; color: var(--ots-muted); font-size: 11px; line-height: 1.55; }
-.ots-field-label { margin: 10px 0 4px; color: var(--ots-faint); font-size: 9.5px; font-weight: 700; letter-spacing: 0.09em; text-transform: uppercase; }
-.ots-path { display: block; padding: 8px 9px; border: 1px solid var(--ots-line); border-radius: 8px; background: rgba(8, 11, 16, 0.55); color: var(--ots-muted); font-family: "Cascadia Code", Consolas, monospace; font-size: 10.5px; overflow-wrap: anywhere; }
-.ots-sheet-hint { margin: 8px 0 0; color: var(--ots-faint); font-size: 10px; }
-.ots-sheet-actions { display: flex; gap: 8px; margin-top: 15px; }
-.ots-sheet-actions .ots-secondary, .ots-sheet-actions .ots-primary { flex: 1 1 0; }
-.ots-setup {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  height: 100dvh;
-  padding: 20px;
-  overflow-y: auto;
-}
-.ots-setup-card {
-  width: 100%;
-  max-width: 390px;
-  padding: 24px;
-  border: 0;
-  border-radius: 20px;
-  background:
-    radial-gradient(110% 90% at 15% 0%, rgba(126, 224, 189, 0.09), rgba(16, 21, 29, 0) 55%),
-    var(--ots-surface);
-  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(160, 184, 214, 0.12);
-}
-.ots-setup-logo {
-  display: grid;
-  place-items: center;
-  width: 54px;
-  height: 54px;
-  margin-bottom: 14px;
-  border: 1px solid rgba(126, 224, 189, 0.3);
-  border-radius: 16px;
-  color: var(--ots-accent);
-  background: rgba(126, 224, 189, 0.1);
-}
-.ots-setup-eyebrow { font-size: 9.5px; font-weight: 700; letter-spacing: 0.13em; text-transform: uppercase; color: var(--ots-accent); }
-.ots-setup-title { margin: 5px 0 0; font-size: 22px; line-height: 1.18; font-weight: 700; letter-spacing: -0.03em; }
-.ots-setup-copy { margin: 8px 0 18px; color: var(--ots-muted); font-size: 11.5px; line-height: 1.6; }
-.ots-setup-form { display: flex; flex-direction: column; }
-.ots-label { margin-bottom: 5px; color: var(--ots-faint); font-size: 9.5px; font-weight: 700; letter-spacing: 0.09em; text-transform: uppercase; }
-.ots-path-input {
-  height: 38px;
-  padding: 0 11px;
-  border: 0;
-  border-radius: 9px;
-  outline: 0;
-  background: rgba(8, 11, 16, 0.72);
-  box-shadow: inset 0 0 0 1px rgba(160, 184, 214, 0.12);
-  color: var(--ots-text);
-  font-family: "Cascadia Code", Consolas, monospace;
-  font-size: 11px;
-  transition: box-shadow 140ms ease;
-}
-.ots-path-input:focus {
-  box-shadow: inset 0 0 0 1px rgba(126, 224, 189, 0.55), 0 0 0 3px rgba(126, 224, 189, 0.07);
-}
-.ots-form-error {
-  margin-top: 8px;
-  padding: 7px 9px;
-  border: 0;
-  border-radius: 8px;
-  background: rgba(255, 124, 138, 0.1);
-  box-shadow: inset 0 0 0 1px rgba(255, 124, 138, 0.24);
-  color: #ffb1b9;
-  font-size: 10.5px;
-}
-.ots-connect { margin-top: 12px; height: 38px; }
-.ots-bridge-card { display: flex; flex-direction: column; align-items: flex-start; }
-.ots-spinner {
-  width: 22px;
-  height: 22px;
-  margin-top: 4px;
-  border: 2px solid rgba(126, 224, 189, 0.22);
-  border-top-color: var(--ots-accent);
-  border-radius: 50%;
-  animation: ots-spin 800ms linear infinite;
-}
-.ots-link-button { margin-top: 12px; border: 0; background: transparent; color: var(--ots-muted); font-size: 11px; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
-.ots-setup-foot { display: flex; align-items: flex-start; gap: 7px; margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--ots-line); color: var(--ots-faint); font-size: 10px; line-height: 1.5; }
-.ots-setup-foot svg { flex: 0 0 auto; margin-top: 1px; }
-/* ------------------------------------------------------------------------- */
-/* Skill tree view                                                           */
-/* ------------------------------------------------------------------------- */
-.ots-tree-app {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  height: 100%;
-  background:
-    radial-gradient(120% 80% at 8% 0%, rgba(121, 168, 255, 0.06), transparent 55%),
-    var(--ots-bg);
-  overflow: hidden;
-}
-.ots-tree-head {
-  flex: 0 0 auto;
-  padding: 12px 14px 10px;
-  border-bottom: 1px solid var(--ots-line);
-  background: linear-gradient(180deg, rgba(21, 28, 38, 0.7), rgba(10, 14, 20, 0.2));
-}
-.ots-tree-top { display: flex; align-items: center; gap: 10px; }
-.ots-rank-badge { display: flex; align-items: center; gap: 9px; flex: 1 1 auto; min-width: 0; }
-.ots-rank-medal {
-  display: grid;
-  place-items: center;
-  width: 38px;
-  height: 38px;
-  flex: 0 0 auto;
-  border-radius: 12px;
-  color: var(--ots-accent);
-  background: linear-gradient(150deg, rgba(126, 224, 189, 0.2), rgba(121, 168, 255, 0.08));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
-}
-.ots-rank-copy { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.ots-rank-name {
-  font-size: 16px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ots-rank-badge[data-rank="0"] .ots-rank-medal { color: #9aa7b8; background: rgba(154, 167, 184, 0.1); }
-.ots-rank-badge[data-rank="1"] .ots-rank-medal { color: #7ee0bd; background: rgba(126, 224, 189, 0.12); }
-.ots-rank-badge[data-rank="2"] .ots-rank-medal { color: #79a8ff; background: rgba(121, 168, 255, 0.13); }
-.ots-rank-badge[data-rank="3"] .ots-rank-medal { color: #c79bff; background: rgba(199, 155, 255, 0.13); }
-.ots-rank-badge[data-rank="4"] .ots-rank-medal { color: #efc06e; background: rgba(239, 192, 110, 0.13); }
-.ots-rank-badge[data-rank="5"] .ots-rank-medal {
-  color: #ffe3a8;
-  background: linear-gradient(150deg, rgba(239, 192, 110, 0.22), rgba(255, 124, 138, 0.16));
-  box-shadow: inset 0 0 0 1px rgba(239, 192, 110, 0.35), 0 0 22px -6px rgba(239, 192, 110, 0.7);
-}
-.ots-tree-tools { display: flex; align-items: center; gap: 6px; flex: 0 1 220px; min-width: 0; }
-.ots-tree-tools .ots-dd-wrap { flex: 1 1 auto; }
-.ots-points-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-top: 10px; }
-.ots-points { color: var(--ots-muted); font-size: 10.5px; }
-.ots-points strong {
-  margin-right: 2px;
-  color: var(--ots-text);
-  font-size: 19px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-}
-.ots-next { color: var(--ots-faint); font-size: 9.5px; text-align: right; }
-.ots-rank-track { height: 4px; margin-top: 7px; overflow: hidden; border-radius: 99px; background: rgba(160, 184, 214, 0.1); }
-.ots-rank-fill {
-  height: 100%;
-  border-radius: inherit;
-  background: linear-gradient(90deg, var(--ots-accent-2), var(--ots-accent));
-  box-shadow: 0 0 12px rgba(126, 224, 189, 0.45);
-  transition: width 420ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-.ots-legend { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; }
-.ots-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 20px;
-  padding: 0 8px;
-  border-radius: 99px;
-  background: rgba(160, 184, 214, 0.055);
-  color: var(--ots-muted);
-  font-size: 9.5px;
-  white-space: nowrap;
-}
-.ots-chip strong { color: var(--ots-text); font-weight: 600; font-variant-numeric: tabular-nums; }
-.ots-chip-dot {
-  width: 5px;
-  height: 5px;
-  flex: 0 0 auto;
-  border-radius: 50%;
-  background: var(--ots-lane, var(--ots-accent));
-  box-shadow: 0 0 8px var(--ots-lane, var(--ots-accent));
-}
-.ots-canvas-scroll {
-  position: relative;
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: 10px 0 14px;
-}
-.ots-canvas {
-  position: relative;
-  min-width: 100%;
-  background-image: radial-gradient(rgba(160, 184, 214, 0.11) 1px, transparent 1px);
-  background-size: 22px 22px;
-}
-.ots-lane-band {
-  position: absolute;
-  left: 8px;
-  right: 8px;
-  z-index: 0;
-  border-radius: 16px;
-  background: linear-gradient(90deg, currentColor, transparent 72%);
-  opacity: 0.055;
-  pointer-events: none;
-}
-.ots-edges { position: absolute; inset: 0; z-index: 1; overflow: visible; pointer-events: none; }
-.ots-edge {
-  fill: none;
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  opacity: 0.32;
-  transition: opacity 240ms ease, stroke-width 240ms ease;
-}
-.ots-edge[data-state="open"] { opacity: 0.55; stroke-dasharray: 5 7; animation: ots-dash 1.5s linear infinite; }
-.ots-edge[data-state="done"] { opacity: 0.95; stroke-width: 2.2; filter: drop-shadow(0 0 6px currentColor); }
-.ots-edge[data-state="locked"] { opacity: 0.14; stroke-dasharray: 3 9; }
-.ots-lane-label {
-  position: absolute;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 20px;
-  padding: 0 8px;
-  border-radius: 99px;
-  background: rgba(9, 13, 19, 0.86);
-  color: var(--ots-muted);
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
-  white-space: nowrap;
-  box-shadow: inset 0 0 0 1px rgba(160, 184, 214, 0.07);
-}
-.ots-lane-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--ots-lane);
-  box-shadow: 0 0 8px var(--ots-lane);
-}
-.ots-lane-score { color: var(--ots-faint); letter-spacing: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
-.ots-node {
-  position: absolute;
-  z-index: 2;
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 9px 10px;
-  border: 0;
-  border-radius: 12px;
-  overflow: hidden;
-  background: linear-gradient(160deg, #161e29, #0f151e);
-  color: var(--ots-text);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35), inset 0 0 0 1px rgba(160, 184, 214, 0.1);
-  transition: transform 140ms ease, box-shadow 160ms ease, background 160ms ease, opacity 160ms ease;
-}
-.ots-node:hover {
-  transform: translateY(-1px);
-  box-shadow: 0 12px 26px rgba(0, 0, 0, 0.45), inset 0 0 0 1px var(--ots-lane);
-}
-.ots-node:active { transform: translateY(0) scale(0.99); }
-.ots-node[data-state="checked"] {
-  background: linear-gradient(160deg, rgba(126, 224, 189, 0.15), rgba(15, 21, 30, 0.94));
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.42), inset 0 0 0 1px var(--ots-lane), 0 0 26px -8px var(--ots-lane);
-}
-.ots-node[data-state="locked"] { opacity: 0.42; cursor: not-allowed; }
-.ots-node[data-state="locked"]:hover {
-  transform: none;
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35), inset 0 0 0 1px rgba(160, 184, 214, 0.1);
-}
-.ots-node[data-state="available"]::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  box-shadow: inset 0 0 0 1px var(--ots-lane);
-  opacity: 0.16;
-  animation: ots-node-pulse 2.8s ease-in-out infinite;
-  pointer-events: none;
-}
-.ots-node-icon {
-  display: grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  flex: 0 0 auto;
-  border-radius: 6px;
-  color: var(--ots-lane);
-  background: rgba(255, 255, 255, 0.045);
-}
-.ots-node[data-state="checked"] .ots-node-icon { background: var(--ots-lane); color: #06120e; }
-.ots-node[data-state="locked"] .ots-node-icon { color: var(--ots-faint); background: rgba(255, 255, 255, 0.03); }
-.ots-node-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
-.ots-node-title {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  font-size: 11.5px;
-  font-weight: 600;
-  line-height: 1.3;
-  letter-spacing: -0.01em;
-}
-.ots-node-meta {
-  color: var(--ots-lane);
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  opacity: 0.85;
-  font-variant-numeric: tabular-nums;
-}
-.ots-root {
-  position: absolute;
-  z-index: 3;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  justify-content: center;
-  gap: 4px;
-  padding: 12px 13px;
-  border-radius: 16px;
-  background: radial-gradient(120% 120% at 10% 0%, rgba(126, 224, 189, 0.19), rgba(14, 20, 28, 0.97));
-  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.5), inset 0 0 0 1px rgba(126, 224, 189, 0.34), 0 0 34px -10px rgba(126, 224, 189, 0.6);
-}
-.ots-root-crest { display: flex; color: var(--ots-accent); }
-.ots-root-title { font-size: 13px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; }
-.ots-root-meta { color: var(--ots-muted); font-size: 9.5px; font-variant-numeric: tabular-nums; }
-.ots-canvas-empty {
-  position: absolute;
-  left: 28px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: var(--ots-faint);
-  font-size: 11px;
-}
-.ots-tree-foot {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 8px 14px 10px;
-  border-top: 1px solid var(--ots-line);
-  color: var(--ots-faint);
-  font-size: 9.5px;
-}
-.ots-tree-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.8; }
-.ots-tree-sync { flex: 0 0 auto; }
-.ots-tree-foot .ots-file-name { max-width: 190px; }
-.ots-tree-loading {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  color: var(--ots-muted);
-  font-size: 11px;
-}
-.ots-tree-state {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 28px 20px;
-  text-align: center;
-}
-@media (max-width: 640px) {
-  .ots-tree-tools { flex-basis: 150px; }
-  .ots-tree-hint { display: none; }
-}
-@media (max-width: 380px) {
-  .ots-focus-label { display: none; }
-  .ots-focus-btn span { display: none; }
-  .ots-focus-btn { width: 24px; padding: 0; }
-}
-@keyframes ots-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
-@keyframes ots-error-flash { 0%, 100% { opacity: 1; } 25% { opacity: 0.3; } 50% { opacity: 1; } 75% { opacity: 0.4; } }
-@keyframes ots-spin { to { transform: rotate(360deg); } }
-@keyframes ots-slide { 0% { transform: translateX(-110%); } 100% { transform: translateX(280%); } }
-@keyframes ots-shimmer { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
-@keyframes ots-fade-in { from { opacity: 0; } to { opacity: 1; } }
-@keyframes ots-toast-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-@keyframes ots-sheet-in { from { opacity: 0; transform: translateY(14px) scale(0.99); } to { opacity: 1; transform: none; } }
-@keyframes ots-widget-in { from { opacity: 0; transform: translateY(8px) scale(0.985); } to { opacity: 1; transform: none; } }
-@keyframes ots-menu-in { from { opacity: 0; transform: translateY(-4px) scale(0.99); } to { opacity: 1; transform: none; } }
-@keyframes ots-dash { to { stroke-dashoffset: -24; } }
-@keyframes ots-node-pulse { 0%, 100% { opacity: 0.1; } 50% { opacity: 0.32; } }
-@media (prefers-reduced-motion: reduce) {
-  .ots-widget, .ots-widget *, .ots-widget *::before, .ots-widget *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
-}
-`

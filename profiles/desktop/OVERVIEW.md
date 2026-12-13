@@ -12,7 +12,6 @@ The active DeepSeek Harness profile for the Web/Desktop GUI. It composes the UI 
 | [`pnpm-lock.yaml`](./pnpm-lock.yaml) | Lockfile for the profile dependencies, including the `link:`/`file:` resolutions. Regenerate with `pnpm install` after changing any local path. |
 | [`pnpm-workspace.yaml`](./pnpm-workspace.yaml) | pnpm settings: a single-package workspace (`.`), `nodeLinker: hoisted`, `autoInstallPeers: false`. |
 | [`compatibility.json`](./compatibility.json) | Extra DSH compatibility pin: `{"dsh-tier-router@0.6.0": ["0.2.2-rc.1"]}`. |
-| [`../global/agent_rules.md`](../global/agent_rules.md) | Human-readable copy of the master/subagent operating rules that are applied through runtime memory. DSH does **not** auto-load this path; it exists so the rules are reviewable and versioned. |
 
 ## How It Works & Wiring
 

@@ -878,6 +878,48 @@ test('head+tail truncation keeps the marker and both ends', () => {
   assert.match(truncated[0].text, /TRUNCATED/)
 })
 
+test('head+tail truncation preserves multi-byte UTF-8 boundaries without U+FFFD', () => {
+  // 4-byte emoji repeated so the 24,576-byte cut lands mid-codepoint if naive.
+  const emoji = '🚀'
+  const text = `${'a'.repeat(3)}${emoji.repeat(20000)}${'b'.repeat(3)}`
+  const truncated = internal.truncatedToolResultContent([{ type: 'text', text }])
+  assert.equal(truncated.length, 1)
+  assert.equal(truncated[0].text.includes('\uFFFD'), false)
+  assert.match(truncated[0].text, /TRUNCATED/)
+})
+
+test('expired pending delegations are pruned before enforcing MAX_PENDING', () => {
+  const realNow = Date.now
+  let now = 1_000_000
+  Date.now = () => now
+  try {
+    const host = makeHost()
+    apply(host)
+    const guard = host.tools.state.guards[0]
+    const { agent: main } = makeAgent({ id: 'session-ttl', preset: 'architect', host })
+    for (let i = 0; i < internal.MAX_PENDING; i += 1) {
+      assert.equal(guard({ agent: main, name: 'subagent' }), undefined)
+    }
+    assert.equal(guard({ agent: main, name: 'subagent' }), internal.DELEGATION_BUSY)
+    // Advance past PENDING_TTL_MS (5 minutes) without any worker consuming slots.
+    now += 5 * 60 * 1000 + 1
+    assert.equal(guard({ agent: main, name: 'subagent' }), undefined)
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test('default apply() does not write diagnostic files unless opted in', async () => {
+  const { existsSync } = await import('node:fs')
+  const { dirname, join } = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const presetDir = dirname(fileURLToPath(import.meta.url))
+  const host = makeHost()
+  apply(host)
+  assert.equal(existsSync(join(presetDir, '.diag.json')), false)
+  assert.equal(existsSync(join(presetDir, '.roster.json')), false)
+})
+
 test('lineage detection uses depth and parentSession only', () => {
   assert.equal(internal.isSubagent({ session: { header: {} } }), false)
   assert.equal(internal.isSubagent({ session: { header: { delegationDepth: 1 } } }), true)

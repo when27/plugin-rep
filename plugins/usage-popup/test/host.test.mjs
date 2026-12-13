@@ -4,13 +4,10 @@
 // Sources are transpiled into test/.build/ (scratch, rewritten per run); the
 // built dist/ directory is never touched by tests.
 
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
+import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-
-const pluginRoot = dirname(dirname(fileURLToPath(import.meta.url)))
+import { join } from 'node:path'
+import { buildHostSources } from './_harness.mjs'
 
 let checks = 0
 let failures = 0
@@ -27,47 +24,8 @@ function eq(actual, expected, label) {
   check(ok, `${label} (expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)})`)
 }
 
-async function buildSources() {
-  const candidates = [
-    join(pluginRoot, 'node_modules', 'typescript'),
-    join(pluginRoot, '..', '..', 'usage-popup', 'node_modules', 'typescript'),
-  ]
-  let ts = null
-  for (const candidate of candidates) {
-    const entry = join(candidate, 'lib', 'typescript.js')
-    if (!existsSync(entry)) continue
-    const module = await import(pathToFileURL(entry).href)
-    ts = module.default ?? module
-    break
-  }
-  if (ts === null) throw new Error('typescript not found for test transpile')
-
-  const buildDir = join(pluginRoot, 'test', '.build')
-  await rm(buildDir, { recursive: true, force: true })
-  await mkdir(join(buildDir, 'host'), { recursive: true })
-  const compile = async (sourcePath, outPath) => {
-    const source = await readFile(sourcePath, 'utf8')
-    const compiled = ts.transpileModule(source, {
-      fileName: sourcePath,
-      compilerOptions: {
-        target: ts.ScriptTarget.ES2022,
-        module: ts.ModuleKind.ESNext,
-        sourceMap: false,
-      },
-    })
-    await writeFile(outPath, compiled.outputText, 'utf8')
-  }
-  await compile(join(pluginRoot, 'src', 'host.ts'), join(buildDir, 'host.js'))
-  for (const name of await readdir(join(pluginRoot, 'src', 'host'))) {
-    if (!name.endsWith('.ts')) continue
-    await compile(join(pluginRoot, 'src', 'host', name), join(buildDir, 'host', name.replace(/\.ts$/, '.js')))
-  }
-  return buildDir
-}
-
-const buildDir = await buildSources()
-const moduleUrl = (relative) => pathToFileURL(join(buildDir, relative)).href
-
+const { moduleUrl, cleanup: cleanupBuild } = await buildHostSources()
+try {
 const { UsageStore, FORMAT, FORMAT_VERSION } = await import(moduleUrl('host/store.js'))
 const { Collector, wrapLlmStream, claimToolFee, TOOL_FEE_DEDUPE_WINDOW_MS } = await import(moduleUrl('host/collector.js'))
 const { createRouteHandler } = await import(moduleUrl('host/route.js'))
@@ -96,7 +54,7 @@ async function withTempDir(run) {
   try {
     return await run(dir)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 }
 
@@ -419,4 +377,64 @@ if (failures > 0) {
   console.error(`${failures} check(s) failed`)
   process.exit(1)
 }
+// Regression: route pagination returns last returned seq as cursor + hasMore, and health exposes error counters.
+await withTempDir(async (dir) => {
+  const store = new UsageStore({ file: join(dir, 'paginated.jsonl') })
+  for (let i = 0; i < 5; i += 1) {
+    store.append(baseInput({ sessionId: `s-${i}` }))
+  }
+  const handler = createRouteHandler(() => ({
+    store,
+    startedAt: 1,
+    transport: { installed: true, intercepted: 0, usageParsed: 0, serverToolFees: 0, errors: 0 },
+  }))
+  const call = async (url) => {
+    const res = { statusCode: 0, body: '', end(t) { this.body = t } }
+    await handler({ method: 'GET', url }, res)
+    return JSON.parse(res.body)
+  }
+  const page1 = await call('/usage-popup/api/usage?since=0&limit=3')
+  eq(page1.records.length, 3, 'page 1 returns 3 records')
+  eq(page1.cursor, 3, 'page 1 cursor stops at last returned record')
+  eq(page1.hasMore, true, 'page 1 reports hasMore=true')
+  const page2 = await call(`/usage-popup/api/usage?since=${page1.cursor}&limit=3`)
+  eq(page2.records.length, 2, 'page 2 returns remaining 2 records')
+  eq(page2.cursor, 5, 'page 2 cursor reaches store tip')
+  eq(page2.hasMore, false, 'page 2 reports hasMore=false')
+  const health = await call('/usage-popup/api/health')
+  eq(health.loadErrors, 0, 'health exposes loadErrors')
+  eq(health.writeErrors, 0, 'health exposes writeErrors')
+})
+
+// Regression: async ctx.inject(['webServer']) route disposer cleans up on late registration and post-dispose.
+{
+  const hostMod = await import(moduleUrl('host.js'))
+  const prevHome = process.env.DSH_HOME
+  await withTempDir(async (dir) => {
+    process.env.DSH_HOME = dir
+    try {
+      let injectCb = null
+      let routeDisposed = 0
+      const fakeCtx = {
+        on: () => () => {},
+        inject: (_deps, cb) => {
+          injectCb = cb
+          return () => {}
+        },
+      }
+      const disposePlugin = hostMod.apply(fakeCtx)
+      check(typeof injectCb === 'function', 'inject callback registered')
+      injectCb({ webServer: { register: () => () => { routeDisposed += 1 } } })
+      disposePlugin()
+      eq(routeDisposed, 1, 'late-registered webServer route is disposed when plugin unloads')
+    } finally {
+      if (prevHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevHome
+    }
+  })
+}
+
 console.log(`${checks} checks passed`)
+} finally {
+  await cleanupBuild()
+}

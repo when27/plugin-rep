@@ -79,6 +79,8 @@ export function createRouteHandler(getState: () => RouteState) {
         cursor: state.store.cursor,
         startedAt: state.startedAt,
         records: state.store.count,
+        loadErrors: state.store.loadErrors,
+        writeErrors: state.store.writeErrors,
         transport: {
           installed: state.transport.installed,
           intercepted: state.transport.intercepted,
@@ -101,18 +103,22 @@ export function createRouteHandler(getState: () => RouteState) {
       return
     }
     const effectiveLimit = Math.min(limit ?? MAX_LIMIT, MAX_LIMIT)
-    const cursor = state.store.cursor
+    const storeCursor = state.store.cursor
     const requestedSince = since ?? 0
-    // A store restart/rotation resets seq to 1 while a browser cursor persists.
-    // `since > cursor` can never match, so replay from 0 and tell the client the
-    // cursor was reset (optional contract addition; older clients ignore it).
-    const reset = requestedSince > cursor
+    // A store restart/rotation resets seq while a browser cursor persists.
+    // `since > storeCursor` can never match, so replay from 0 and tell the client.
+    const reset = requestedSince > storeCursor
+    const effectiveSince = reset ? 0 : requestedSince
+    const records = state.store.since(effectiveSince, effectiveLimit)
+    const cursor = records.length > 0 ? records[records.length - 1]!.seq : effectiveSince
     sendJson(res, 200, {
       format: FORMAT,
       version: FORMAT_VERSION,
       cursor,
+      latestCursor: storeCursor,
+      hasMore: cursor < storeCursor,
       ...(reset ? { reset: true } : {}),
-      records: state.store.since(reset ? 0 : requestedSince, effectiveLimit),
+      records,
     })
   }
 }

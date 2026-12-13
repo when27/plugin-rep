@@ -20,6 +20,7 @@
   "files": [
     "dist/index.js",
     "dist/client.js",
+    "dist/host/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
@@ -34,7 +35,6 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-sidebar",
         "@deepseek-ai/dsh-client-ui-renderer"
       ]
     }
@@ -58,6 +58,8 @@
     "react-dom": "^18.2.0"
   },
   "devDependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
     "typescript": "5.7.2"
   }
 }

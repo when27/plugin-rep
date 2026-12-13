@@ -1,0 +1,22 @@
+{
+  "name": "dsh-plugin-rep",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node scripts/run-all.mjs build",
+    "test:preset": "node presets/architect-preset/smoke.test.mjs",
+    "test:launcher": "npm --prefix plugins/plugin-launcher test",
+    "test:usage": "npm --prefix plugins/usage-popup test",
+    "test:obsidian": "npm --prefix plugins/obsidian-task-sync test",
+    "test": "node scripts/run-all.mjs test",
+    "pack:all": "node scripts/run-all.mjs pack"
+  },
+  "devDependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "typescript": "5.7.2"
+  }
+}

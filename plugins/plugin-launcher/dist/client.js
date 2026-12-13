@@ -52,7 +52,6 @@ window.__ModuleLoader__.load({
         const tools = new Map();
         const listeners = new Set();
         let cached = null;
-        let disposed = false;
         const emit = () => {
             for (const listener of Array.from(listeners)) {
                 try {
@@ -66,8 +65,6 @@ window.__ModuleLoader__.load({
         return {
             version: 1,
             register(tool) {
-                if (disposed)
-                    throw new Error('plugin-launcher: registry was disposed');
                 const entry = normalizeTool(tool);
                 // A re-registration under the same id replaces the old row.
                 tools.set(entry.id, entry);
@@ -242,8 +239,14 @@ window.__ModuleLoader__.load({
      */
     function LauncherButton({ wide, controller, }) {
         const open = useLauncherOpen(controller);
+        const [hovered, setHovered] = (0, react_1.useState)(false);
         const iconSize = wide ? 15 : 17;
-        const idleColor = 'var(--dsw-alias-label-secondary, inherit)';
+        const idleColor = hovered
+            ? 'var(--dsw-alias-label-primary, inherit)'
+            : 'var(--dsw-alias-label-secondary, inherit)';
+        const idleBackground = hovered
+            ? 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.14))'
+            : 'transparent';
         const activeBackground = 'rgba(126, 224, 189, 0.14)';
         const activeColor = '#7ee0bd';
         const style = {
@@ -258,7 +261,7 @@ window.__ModuleLoader__.load({
             padding: wide ? '0 9px' : 0,
             border: 0,
             borderRadius: 8,
-            background: open ? activeBackground : 'transparent',
+            background: open ? activeBackground : idleBackground,
             color: open ? activeColor : idleColor,
             font: 'inherit',
             fontSize: 12,
@@ -266,17 +269,7 @@ window.__ModuleLoader__.load({
             cursor: 'pointer',
             textAlign: 'left',
         };
-        return ((0, jsx_runtime_1.jsxs)("button", { type: "button", style: style, title: open ? `Close ${SIDEBAR_LABEL}` : `Open ${SIDEBAR_LABEL}`, "aria-label": open ? `Close ${SIDEBAR_LABEL}` : `Open ${SIDEBAR_LABEL}`, "aria-haspopup": "dialog", "aria-pressed": open, onClick: () => controller.toggle(), onMouseEnter: (event) => {
-                event.currentTarget.style.background = open
-                    ? activeBackground
-                    : 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.14))';
-                event.currentTarget.style.color = open
-                    ? activeColor
-                    : 'var(--dsw-alias-label-primary, inherit)';
-            }, onMouseLeave: (event) => {
-                event.currentTarget.style.background = open ? activeBackground : 'transparent';
-                event.currentTarget.style.color = open ? activeColor : idleColor;
-            }, children: [(0, jsx_runtime_1.jsx)(LauncherGlyph, { size: iconSize }), wide ? ((0, jsx_runtime_1.jsx)("span", { style: {
+        return ((0, jsx_runtime_1.jsxs)("button", { type: "button", style: style, title: open ? `Close ${SIDEBAR_LABEL}` : `Open ${SIDEBAR_LABEL}`, "aria-label": open ? `Close ${SIDEBAR_LABEL}` : `Open ${SIDEBAR_LABEL}`, "aria-haspopup": "dialog", "aria-pressed": open, onClick: () => controller.toggle(), onMouseEnter: () => setHovered(true), onMouseLeave: () => setHovered(false), children: [(0, jsx_runtime_1.jsx)(LauncherGlyph, { size: iconSize }), wide ? ((0, jsx_runtime_1.jsx)("span", { style: {
                         minWidth: 0,
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
@@ -353,10 +346,10 @@ window.__ModuleLoader__.load({
      * are ignored so a stale row cannot close the menu.
      */
     function runTool(registry, controller, id) {
-        const launched = registry.select(id);
-        if (launched)
-            controller.setOpen(false);
-        return launched;
+        if (registry.get(id) === null)
+            return false;
+        controller.setOpen(false);
+        return registry.select(id);
     }
     // ---------------------------------------------------------------------------
     // Styles. Scoped to the dialog so the host theme tokens keep driving the

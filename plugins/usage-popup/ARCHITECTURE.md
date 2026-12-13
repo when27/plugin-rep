@@ -558,16 +558,13 @@ errors will not fail the build.
 
 ```bash
 cd plugins/usage-popup
-node test/logic.test.mjs        # 75
-node test/host.test.mjs         # 95
-node test/transport.test.mjs    # 58
-node test/integration.test.mjs  # 55
-node test/client.test.mjs       # 23
+npm test   # runs build + all 5 suites (325 checks total)
 ```
 
-Total at 0.3.0: **306 checks**. The suites are dependency-free (Node built-ins
-only) and transpile the real source in memory. `integration.test.mjs` loads the
-built host modules, so run `npm run build` first when host code changed.
+Individual suites: `node test/logic.test.mjs` (75), `node test/host.test.mjs` (105),
+`node test/transport.test.mjs` (62), `node test/integration.test.mjs` (55), and
+`node test/client.test.mjs` (28). All suites use `test/_harness.mjs` (isolated
+`os.tmpdir()` host transpile + in-memory multi-file client bundle evaluation).
 
 ### 5.6 Release checklist — ship to the desktop GUI
 
@@ -578,36 +575,17 @@ source tree. Repack and reinstall are required.
 cd plugins/usage-popup
 
 # 1. Verify
-node test/logic.test.mjs && node test/host.test.mjs && \
-node test/transport.test.mjs && node test/integration.test.mjs && \
-node test/client.test.mjs
+npm test
 
-# 2. Bump the version (so pnpm sees a new artifact)
-#    edit package.json: "version": "0.3.0" -> next version
+# 2. Bump package.json version if shipping a new release, then pack:
+npm pack
 
-# 3. Build
-npm run build
+# 3. Point the profile at the tarball (both repo and live profiles/desktop/package.json):
+#    "usage-popup": "file:<repo>/plugins/usage-popup/usage-popup-<version>.tgz"
 
-# 4. Pack (local cache avoids sandboxed npm-cache write failures)
-npm pack --cache ./.npm-cache
-rm -rf .npm-cache
-
-# 5. Point the profile at the new tarball (edit BOTH copies)
-#    live:  C:/Users/Administrator/.dsh/profiles/desktop/package.json
-#    repo:  profiles/desktop/package.json
-#    "usage-popup": "file:C:/Users/Administrator/Documents/deepseek-harness/default-workspace/plugins/usage-popup/usage-popup-<version>.tgz"
-
-# 6. Install into the live profile
-cd "C:/Users/Administrator/.dsh/profiles/desktop"
+# 4. Install into the live profile
+cd ~/.dsh/profiles/desktop
 pnpm install
-
-# 7. Verify what is installed
-node -e "console.log(require('./node_modules/usage-popup/package.json').version)"
-grep -c "shell.overlay" node_modules/usage-popup/dist/client.js          # 2
-grep -c "__DSH_PLUGIN_LAUNCHER_V1__" node_modules/usage-popup/dist/client.js  # 1
-grep -c "usage-popup.ledger" node_modules/usage-popup/dist/client.js     # 1
-grep -c "sidebar.footer.action" node_modules/usage-popup/dist/client.js  # 0
-grep -c "data-composer-stat" node_modules/usage-popup/dist/client.js     # 0
 ```
 
 Then **fully restart DSH** (quit from the tray, relaunch). A page refresh alone

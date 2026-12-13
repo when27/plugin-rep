@@ -87,6 +87,7 @@ export class UsageStore {
   private nextSeq = 1
   private queue: Promise<void> = Promise.resolve()
   private appends = 0
+  private dirEnsured = false
 
   constructor(options: { file?: string } = {}) {
     this.file = options.file ?? resolveRecordsPath()
@@ -99,11 +100,9 @@ export class UsageStore {
     this.maxSeq = 0
     try {
       if (!existsSync(this.file)) return
+      let oversized = false
       try {
-        if (statSync(this.file).size >= ROTATE_BYTES) {
-          this.rotateSync()
-          return
-        }
+        oversized = statSync(this.file).size >= ROTATE_BYTES
       } catch {
         /* size unavailable: keep appending */
       }
@@ -134,6 +133,7 @@ export class UsageStore {
       }
       // Duplicate/backwards seqs are tolerated: stay strictly after the max.
       this.nextSeq = this.maxSeq + 1
+      if (oversized) this.rotateSync()
     } catch {
       this.loadErrors += 1
     }
@@ -153,14 +153,15 @@ export class UsageStore {
 
   /** Ascending records with `seq > since`, capped at `limit`. */
   since(since: number, limit = 500): UsageRecord[] {
-    const out: UsageRecord[] = []
-    if (!(limit > 0)) return out
-    for (const record of this.records) {
-      if (record.seq <= since) continue
-      out.push(record)
-      if (out.length >= limit) break
+    if (!(limit > 0) || this.records.length === 0) return []
+    let lo = 0
+    let hi = this.records.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (this.records[mid]!.seq <= since) lo = mid + 1
+      else hi = mid
     }
-    return out
+    return this.records.slice(lo, lo + limit)
   }
 
   get cursor(): number {
@@ -185,7 +186,10 @@ export class UsageStore {
   }
 
   private async write(record: UsageRecord): Promise<void> {
-    await mkdir(dirname(this.file), { recursive: true })
+    if (!this.dirEnsured) {
+      await mkdir(dirname(this.file), { recursive: true })
+      this.dirEnsured = true
+    }
     this.appends += 1
     if (this.appends % 256 === 0) {
       try {

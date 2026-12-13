@@ -108,7 +108,8 @@ function newAccumulator(): Accumulator {
 
 function addTool(target: Map<string, number>, name: string | null, requests: number): void {
   if (name === null || !(requests > 0)) return
-  target.set(name, (target.get(name) ?? 0) + requests)
+  // Cumulative usage frames in SSE streams repeat prior totals; keep the high-water mark.
+  target.set(name, Math.max(target.get(name) ?? 0, requests))
 }
 
 /** Map a provider `*_requests` counter key to a canonical tool name. */
@@ -397,10 +398,10 @@ function observeInBackground(
       for (const tool of parsed.tools) {
         try {
           options.onTools?.(tool, sessionId)
+          stats.serverToolFees += 1
         } catch {
           stats.errors += 1
         }
-        stats.serverToolFees += 1
       }
     } catch {
       stats.errors += 1
@@ -444,7 +445,7 @@ export function installFetchTransport(options: TransportOptions = {}): () => voi
       }
     }
 
-    if (!isModelEndpoint(url)) return original.call(this, input, effectiveInit)
+    if (method !== 'POST' || !isModelEndpoint(url)) return original.call(this, input, effectiveInit)
 
     stats.intercepted += 1
     const result = original.call(this, input, effectiveInit)
@@ -475,9 +476,8 @@ export function installFetchTransport(options: TransportOptions = {}): () => voi
       }
       try {
         if (target[TRANSPORT_SYMBOL] === handle) delete target[TRANSPORT_SYMBOL]
-        else target[TRANSPORT_SYMBOL] = undefined
       } catch {
-        target[TRANSPORT_SYMBOL] = undefined
+        if (target[TRANSPORT_SYMBOL] === handle) target[TRANSPORT_SYMBOL] = undefined
       }
       stats.installed = false
     },

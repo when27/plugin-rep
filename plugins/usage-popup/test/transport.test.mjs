@@ -2,12 +2,7 @@
 // and fetch-wrapper transparency.
 // Run with: node test/transport.test.mjs
 
-import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-
-const pluginRoot = dirname(dirname(fileURLToPath(import.meta.url)))
+import { buildHostSources } from './_harness.mjs'
 
 let checks = 0
 let failures = 0
@@ -23,46 +18,8 @@ function eq(actual, expected, label) {
   check(Object.is(actual, expected), `${label} (expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)})`)
 }
 
-async function buildSources() {
-  const candidates = [
-    join(pluginRoot, 'node_modules', 'typescript'),
-    join(pluginRoot, '..', '..', 'usage-popup', 'node_modules', 'typescript'),
-  ]
-  let ts = null
-  for (const candidate of candidates) {
-    const entry = join(candidate, 'lib', 'typescript.js')
-    if (!existsSync(entry)) continue
-    const module = await import(pathToFileURL(entry).href)
-    ts = module.default ?? module
-    break
-  }
-  if (ts === null) throw new Error('typescript not found for test transpile')
-
-  const buildDir = join(pluginRoot, 'test', '.build')
-  await rm(buildDir, { recursive: true, force: true })
-  await mkdir(join(buildDir, 'host'), { recursive: true })
-  const compile = async (sourcePath, outPath) => {
-    const source = await readFile(sourcePath, 'utf8')
-    const compiled = ts.transpileModule(source, {
-      fileName: sourcePath,
-      compilerOptions: {
-        target: ts.ScriptTarget.ES2022,
-        module: ts.ModuleKind.ESNext,
-        sourceMap: false,
-      },
-    })
-    await writeFile(outPath, compiled.outputText, 'utf8')
-  }
-  await compile(join(pluginRoot, 'src', 'host.ts'), join(buildDir, 'host.js'))
-  for (const name of await readdir(join(pluginRoot, 'src', 'host'))) {
-    if (!name.endsWith('.ts')) continue
-    await compile(join(pluginRoot, 'src', 'host', name), join(buildDir, 'host', name.replace(/\.ts$/, '.js')))
-  }
-  return buildDir
-}
-
-const buildDir = await buildSources()
-const moduleUrl = (relative) => pathToFileURL(join(buildDir, relative)).href
+const { moduleUrl, cleanup: cleanupBuild } = await buildHostSources()
+try {
 const {
   addIncludeUsage,
   parseWireUsage,
@@ -355,6 +312,40 @@ const realFetch = globalThis.fetch
   }
 }
 
+// Regression: GET /messages is not intercepted, and cumulative SSE server_tool_use frames use high-water max.
+{
+  const previous = globalThis.fetch
+  const sse =
+    'data: {"type":"message_start","message":{"usage":{"server_tool_use":{"web_search_requests":2}}}}\n\n' +
+    'data: {"type":"message_delta","usage":{"input_tokens":10,"output_tokens":5,"server_tool_use":{"web_search_requests":2}}}\n\n'
+  globalThis.fetch = async () =>
+    new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  const stats = createTransportStats()
+  const tools = []
+  const dispose = installFetchTransport({
+    stats,
+    onTools: (tool) => tools.push(tool),
+  })
+  try {
+    await globalThis.fetch('https://api.deepseek.com/anthropic/v1/messages', { method: 'GET' })
+    eq(stats.intercepted, 0, 'GET /messages is not intercepted')
+    const postRes = await globalThis.fetch('https://api.deepseek.com/anthropic/v1/messages', {
+      method: 'POST',
+      body: JSON.stringify({ stream: true }),
+    })
+    await postRes.text()
+    for (let attempt = 0; attempt < 100 && tools.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    eq(stats.intercepted, 1, 'POST /messages is intercepted')
+    eq(tools.length, 1, 'cumulative SSE frames produce one tool entry')
+    eq(tools[0].requests, 2, 'cumulative SSE tool count takes max (2), not sum (4)')
+  } finally {
+    dispose()
+    globalThis.fetch = previous
+  }
+}
+
 globalThis.fetch = realFetch
 
 if (failures > 0) {
@@ -362,3 +353,6 @@ if (failures > 0) {
   process.exit(1)
 }
 console.log(`${checks} checks passed`)
+} finally {
+  await cleanupBuild()
+}

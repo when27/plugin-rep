@@ -75,22 +75,7 @@ of a second.
 
 ## Why an in-app widget, not a pop-out window
 
-The desktop client denies renderer-initiated windows. Its main window installs
-`setWindowOpenHandler` and returns `{ action: 'deny' }` for every request (plain
-`http(s)` destinations are handed to the system browser instead). The renderer
-bridge exposed to plugins only covers desktop-owned features such as file save,
-clipboard images, file drag, shortcuts, directory picking, updates, and locale;
-there is no "create window" channel. A plugin manifest's `dsh.client` block
-accepts `platform`, `immediately`, `inject`, and `external` only, so there is no
-permission that could allow one either. `window.open()` therefore returns
-`null`; the previous implementation showed an "Allow pop-ups" alert at that
-point. It was the plugin's own alert, not a desktop dialog.
-
-Rather than depend on a blocked primitive, the checklist renders through the
-root `shell.overlay` slot into a portal on `document.body`. All file syncing,
-Markdown parsing, and conflict handling still run in the main window against the
-same authenticated Host bridge — no second window, `BroadcastChannel`, or token
-relay is involved.
+The desktop client denies renderer-initiated `window.open()` calls, so the widget renders in-app through the root `shell.overlay` slot into a portal on `document.body` and talks to the same-origin Host bridge directly.
 
 ## Install
 
@@ -177,11 +162,11 @@ folder; deleting the note on purpose is remembered). Any other
           - [ ] C++17 / C++20 / C++23 · 4
 ```
 
-- A level-2 heading starts a lane (branch).
+- Any heading at level 2 or deeper (`##`–`######`) starts a lane (branch).
 - A checklist line is a node; its indentation depth becomes its column, and its
   parent is the nearest less-indented node above it.
-- The number after the middle dot (`·` or `|`) is the node's point value. Without
-  one, a node is worth 1 point.
+- The number after the middle dot (`·` or `|`) is the node's point value (clamped
+  to `0..99`). Without one, a node is worth 1 point.
 - `[ ]` / `[x]` stay ordinary Obsidian checkboxes, so the note remains readable
   and editable in Obsidian. Toggling in either place updates the other.
 - A node is **locked** in the UI until its parent is checked; checking a locked
@@ -219,19 +204,19 @@ Principal Engineer.
 
 ```text
 src/host.js       Host bridge, checklist + skill-tree parsers, watcher, SSE
-src/client.tsx    React UI, plugin-launcher tool registration, draggable overlay, tree canvas, bridge client
-tests/            Node tests for parsing, exact-line writes, tree layout, and bundle loading
-scripts/build.mjs TypeScript transpile + Harness client-module wrapper
+src/host/         Vault containment, symlink check, atomicWrite primitives
+src/client.tsx    React UI, bridge client, floating overlay, checklist & tree views
+src/client/       Launcher bridge, locale dictionaries, skill-tree model, styles.css
+tests/            Node tests for backend, HTTP/SSE bridge, and client smoke
+scripts/build.mjs TypeScript transpile + Harness client-module bundler
 ```
 
-`npm test` runs the backend test file directly with Node's test harness. The
-build intentionally uses `transpileModule`: the client module has no Harness
-Client package imports beyond React and React DOM. `tests/client-smoke.mjs`
-server-renders the skill-tree canvas from the real bundled tree and the focus
-timer at its default state, so layout and markup regressions fail without a
-browser. It also exercises the focus-duration parser and the tag pill renderer.
-The bridge suite performs a real HTTP rollover, including the stale-revision
-409 and the append-to-existing-tomorrow path.
+`npm test` runs `npm run build` followed by all three test suites
+(`tests/backend.test.mjs`, `tests/bridge.test.mjs`, and `tests/client-smoke.mjs`).
+`tests/client-smoke.mjs` server-renders the skill-tree canvas and focus timer,
+exercises the duration parser, tag pill renderer, and `launcherRegistry` contract
+without a browser. `tests/bridge.test.mjs` performs a real HTTP/SSE integration
+run including stale-revision 409 and rollover.
 
 ## Notes and limits
 

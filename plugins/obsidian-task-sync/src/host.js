@@ -9,10 +9,20 @@
 // `YYYY-MM-DD-Checklist-<Title>.md` convention. No endpoint accepts an arbitrary
 // path, so the public surface cannot be turned into a general file browser.
 
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { watch } from 'node:fs'
-import { readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
+import {
+  atomicWrite,
+  hasControlChars,
+  HttpError,
+  isInsideRoot,
+  MAX_FILE_BYTES,
+  readBoundedFile,
+  requireRoot,
+  revisionOf,
+} from './host/fs-vault.js'
 
 export const name = 'obsidian-task-sync'
 export const inject = ['webServer']
@@ -27,7 +37,6 @@ const HEADING_RE = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/
 // The separator is deliberately explicit so ordinary task text never loses
 // characters to the point parser.
 const TREE_POINTS_RE = /^(.*)\s*(?:\u00b7|\|)\s*(\d{1,3})(?:\s*(?:pts?|points?))?\s*$/i
-const MAX_FILE_BYTES = 2 * 1024 * 1024
 const MAX_TREE_NODES = 2000
 const MAX_BODY_BYTES = 1024 * 1024
 const MAX_TASK_TEXT = 500
@@ -35,6 +44,15 @@ const MAX_TITLE = 60
 
 const BOOT_GLOBAL = '__OBSIDIAN_TASK_SYNC__'
 const API_VERSION = 1
+
+function isValidSessionToken(supplied) {
+  if (typeof supplied !== 'string') return false
+  const a = Buffer.from(supplied, 'utf8')
+  const b = Buffer.from(SESSION_TOKEN, 'utf8')
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+
+const activeWatchStreams = new Set()
 
 function bootPayload() {
   return { token: SESSION_TOKEN, apiVersion: API_VERSION }
@@ -72,6 +90,20 @@ export function apply(ctx) {
       }),
     'obsidian-task-sync: boot token injection',
   )
+
+  const closeActiveStreams = () => {
+    for (const close of Array.from(activeWatchStreams)) {
+      try {
+        close()
+      } catch {
+        // Ignore individual close errors.
+      }
+    }
+    activeWatchStreams.clear()
+  }
+
+  ctx.effect(() => closeActiveStreams, 'obsidian-task-sync: close active watch streams')
+  return closeActiveStreams
 }
 
 /** Test seam: the per-process bridge token. Not exposed over HTTP. */
@@ -95,6 +127,7 @@ export async function handleHttp(req, res, resolveConnection = () => undefined) 
     const headers = {}
     for (const [key, value] of Object.entries(req.headers)) {
       if (typeof value === 'string') headers[key] = value
+      else if (Array.isArray(value)) headers[key] = value.join(', ')
     }
     const request = new Request(url, {
       method,
@@ -155,7 +188,19 @@ async function writeNodeResponse(req, res, response) {
         const { done, value } = await reader.read()
         if (done) break
         if (!res.write(Buffer.from(value))) {
-          await new Promise((resolve) => res.once('drain', resolve))
+          const ok = await new Promise((resolve) => {
+            const onDrain = () => { cleanup(); resolve(true) }
+            const onClose = () => { cleanup(); resolve(false) }
+            const cleanup = () => {
+              res.off?.('drain', onDrain) ?? res.removeListener?.('drain', onDrain)
+              res.off?.('close', onClose) ?? res.removeListener?.('close', onClose)
+              res.off?.('error', onClose) ?? res.removeListener?.('error', onClose)
+            }
+            res.once('drain', onDrain)
+            res.once('close', onClose)
+            res.once('error', onClose)
+          })
+          if (!ok) break
         }
       }
     } catch {
@@ -217,7 +262,7 @@ async function handleRoute(request, resolveConnection = () => undefined) {
       throw new HttpError(405, 'method-not-allowed', 'The checklist bridge accepts POST requests')
     }
     const supplied = request.headers.get('x-obsidian-task-sync-token')
-    if (supplied !== SESSION_TOKEN) {
+    if (!isValidSessionToken(supplied)) {
       throw new HttpError(401, 'unauthorized', 'The checklist bridge token is missing or expired')
     }
 
@@ -352,21 +397,12 @@ function json(value, status = 200) {
   })
 }
 
-class HttpError extends Error {
-  constructor(status, code, message, details) {
-    super(message)
-    this.status = status
-    this.code = code
-    this.details = details
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Live watch stream (Server-Sent Events)
 // ---------------------------------------------------------------------------
 
 function watchEvents(request, url) {
-  if (url.searchParams.get('token') !== SESSION_TOKEN) {
+  if (!isValidSessionToken(url.searchParams.get('token'))) {
     return json(
       { error: { code: 'unauthorized', message: 'The checklist bridge token is missing or expired' } },
       401,
@@ -375,6 +411,8 @@ function watchEvents(request, url) {
   const root = url.searchParams.get('root') ?? ''
   const file = url.searchParams.get('file') ?? ''
   const tree = url.searchParams.get('tree') ?? ''
+  if (file !== '') requireChecklistFile(file)
+  if (tree !== '') requireTreeFile(tree)
   const encoder = new TextEncoder()
   let watcher
   let heartbeat
@@ -383,12 +421,15 @@ function watchEvents(request, url) {
   let lastRevision = null
   let lastTreeRevision = null
   let watchRoot = null
+  let closeStream = () => {}
 
   const stream = new ReadableStream({
     async start(controller) {
       const close = () => {
         if (closed) return
         closed = true
+        activeWatchStreams.delete(close)
+        request.signal?.removeEventListener?.('abort', close)
         if (timer !== undefined) clearTimeout(timer)
         if (heartbeat !== undefined) clearInterval(heartbeat)
         try {
@@ -402,6 +443,8 @@ function watchEvents(request, url) {
           // The browser may already have cancelled the stream.
         }
       }
+      closeStream = close
+      activeWatchStreams.add(close)
       const send = (event, data) => {
         if (closed) return
         try {
@@ -519,7 +562,7 @@ function watchEvents(request, url) {
       await publishTrees()
 
       try {
-        watcher = watch(watchRoot, { persistent: true }, (_eventType, filename) => {
+        watcher = watch(watchRoot, { persistent: false }, (_eventType, filename) => {
           if (filename === null || filename === undefined) {
             schedule()
             return
@@ -541,6 +584,8 @@ function watchEvents(request, url) {
           message: error instanceof Error ? error.message : 'The filesystem watcher could not start',
           at: Date.now(),
         })
+        close()
+        return
       }
 
       heartbeat = setInterval(() => {
@@ -556,14 +601,7 @@ function watchEvents(request, url) {
       if (request.signal?.aborted === true) close()
     },
     cancel() {
-      closed = true
-      if (timer !== undefined) clearTimeout(timer)
-      if (heartbeat !== undefined) clearInterval(heartbeat)
-      try {
-        watcher?.close()
-      } catch {
-        // Already closed.
-      }
+      closeStream()
     },
   })
 
@@ -588,35 +626,6 @@ async function checkVault(rawRoot) {
   return { root, files, writable: true }
 }
 
-async function requireRoot(rawRoot) {
-  if (typeof rawRoot !== 'string') {
-    throw new HttpError(400, 'invalid-root', 'Choose the absolute path of an Obsidian folder')
-  }
-  const trimmed = rawRoot.trim()
-  if (trimmed.length === 0 || trimmed.length > 4096 || trimmed.includes('\0')) {
-    throw new HttpError(400, 'invalid-root', 'The folder path is empty or invalid')
-  }
-  if (!path.isAbsolute(trimmed)) {
-    throw new HttpError(400, 'invalid-root', 'The Obsidian folder path must be absolute')
-  }
-  const resolved = path.resolve(trimmed)
-  let root = resolved
-  try {
-    // Normalize Windows 8.3 segments to their long form. libuv's fs.watch
-    // asserts when a watched directory and the event filename use different
-    // short/long spellings; realpath prevents that class of crash.
-    root = await realpath(resolved)
-    const info = await stat(root)
-    if (!info.isDirectory()) {
-      throw new HttpError(400, 'vault-not-directory', 'That path is a file, not a folder')
-    }
-  } catch (error) {
-    if (error instanceof HttpError) throw error
-    throw new HttpError(404, 'vault-missing', 'That folder does not exist')
-  }
-  return root
-}
-
 async function requireDocument(rawRoot, rawFile) {
   const root = await requireRoot(rawRoot)
   return readDocument(root, rawFile)
@@ -629,6 +638,7 @@ function requireChecklistFile(rawFile) {
   const file = rawFile.trim()
   if (
     file.length === 0 ||
+    hasControlChars(file) ||
     path.basename(file) !== file ||
     file.includes('/') ||
     file.includes('\\') ||
@@ -646,8 +656,7 @@ function requireChecklistFile(rawFile) {
 function checklistPath(root, rawFile) {
   const file = requireChecklistFile(rawFile)
   const full = path.resolve(root, file)
-  const relative = path.relative(root, full)
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+  if (!isInsideRoot(root, full)) {
     throw new HttpError(400, 'invalid-file', 'The checklist file must live inside the Obsidian folder')
   }
   return { file, full }
@@ -739,20 +748,40 @@ export async function listChecklists(root) {
 // Markdown parsing and exact-line mutations
 // ---------------------------------------------------------------------------
 
+function frontmatterEndIndex(lines) {
+  if (lines.length === 0 || stripCarriage(lines[0]) !== '---') return 0
+  for (let i = 1; i < lines.length; i += 1) {
+    const trimmed = stripCarriage(lines[i]).trim()
+    if (trimmed === '---' || trimmed === '...') return i + 1
+  }
+  return 0
+}
+
+function updateFenceState(line, fence) {
+  if (fence === null) {
+    const open = /^\s{0,3}(`{3,}|~{3,})/.exec(line)
+    if (open === null) return { fence, toggled: false }
+    const ch = open[1][0]
+    if (ch === '`' && line.slice(open[0].length).includes('`')) return { fence, toggled: false }
+    return { fence: { ch, len: open[1].length }, toggled: true }
+  }
+  const close = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line)
+  if (close !== null && close[1][0] === fence.ch && close[1].length >= fence.len) {
+    return { fence: null, toggled: true }
+  }
+  return { fence, toggled: false }
+}
+
 export function parseTasks(content) {
   const lines = content.split('\n')
   const tasks = []
   let section = null
   let fence = null
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index].endsWith('\r') ? lines[index].slice(0, -1) : lines[index]
-    const fenceMarker = /^\s{0,3}(`{3,}|~{3,})/.exec(line)
-    if (fenceMarker !== null) {
-      if (fence === null) fence = fenceMarker[1][0]
-      else if (fenceMarker[1][0] === fence) fence = null
-      continue
-    }
-    if (fence !== null) continue
+  for (let index = frontmatterEndIndex(lines); index < lines.length; index += 1) {
+    const line = stripCarriage(lines[index])
+    const nextFence = updateFenceState(line, fence)
+    fence = nextFence.fence
+    if (nextFence.toggled || fence !== null) continue
     const heading = HEADING_RE.exec(line)
     if (heading !== null) {
       section = heading[1].trim()
@@ -819,10 +848,11 @@ export function appendTaskToContent(content, rawText) {
 
   const lines = content.split('\n')
   const afterLastTask = tasks[tasks.length - 1].line
-  if (afterLastTask === lines.length && !content.endsWith('\n')) {
-    lines[lines.length - 1] += eol === '\r\n' ? '\r' : ''
+  const atEndWithoutNewline = afterLastTask === lines.length && !content.endsWith('\n')
+  if (atEndWithoutNewline && eol === '\r\n' && !lines[lines.length - 1].endsWith('\r')) {
+    lines[lines.length - 1] += '\r'
   }
-  const carry = eol === '\r\n' && afterLastTask < lines.length ? '\r' : ''
+  const carry = eol === '\r\n' ? '\r' : ''
   lines.splice(afterLastTask, 0, `- [ ] ${text}${carry}`)
   return lines.join('\n')
 }
@@ -884,6 +914,14 @@ export function appendTaskLinesToContent(content, rawLines) {
   return { content: next, appended: additions.length, skipped: skipped.length }
 }
 
+function finishLineRemoval(remaining, hadTrailingNewline) {
+  if (remaining.length === 0) return ''
+  if (!hadTrailingNewline && remaining[remaining.length - 1].endsWith('\r')) {
+    remaining[remaining.length - 1] = remaining[remaining.length - 1].slice(0, -1)
+  }
+  return remaining.join('\n')
+}
+
 export function removeTaskLinesFromContent(content, lineNumbers) {
   if (!Array.isArray(lineNumbers)) {
     throw new HttpError(400, 'invalid-order', 'Task line numbers must be a list')
@@ -901,7 +939,10 @@ export function removeTaskLinesFromContent(content, lineNumbers) {
     drop.add(index)
   }
   if (drop.size === 0) return content
-  return lines.filter((_line, index) => !drop.has(index)).join('\n')
+  return finishLineRemoval(
+    lines.filter((_line, index) => !drop.has(index)),
+    content.endsWith('\n'),
+  )
 }
 
 export function deleteTaskFromContent(content, lineNumber, raw) {
@@ -918,7 +959,7 @@ export function deleteTaskFromContent(content, lineNumber, raw) {
     throw new HttpError(409, 'stale', 'That task changed on disk before the delete arrived')
   }
   lines.splice(index, 1)
-  return lines.join('\n')
+  return finishLineRemoval(lines, content.endsWith('\n'))
 }
 
 export function reorderTasksInContent(content, order) {
@@ -964,35 +1005,14 @@ function normalizeTaskText(rawText) {
   return text
 }
 
-export async function readDocument(root, rawFile) {
-  const { file, full } = checklistPath(root, rawFile)
-  const parsed = parseChecklistFileName(file)
-  if (parsed === null) {
-    throw new HttpError(400, 'invalid-file', 'Checklist filenames must start with YYYY-MM-DD')
-  }
-  let info
-  try {
-    info = await stat(full)
-  } catch {
-    throw new HttpError(404, 'missing-file', 'That checklist does not exist yet')
-  }
-  if (!info.isFile()) throw new HttpError(400, 'invalid-file', 'The checklist is not a regular file')
-  if (info.size > MAX_FILE_BYTES) {
-    throw new HttpError(413, 'file-too-large', 'The checklist is larger than 2 MB')
-  }
-  let content
-  try {
-    content = await readFile(full, 'utf8')
-  } catch {
-    throw new HttpError(500, 'read-failed', 'The checklist could not be read')
-  }
+function buildDocument(root, file, parsed, content, info) {
   const tasks = parseTasks(content)
   return {
     root,
     file,
     date: parsed.date,
     title: parsed.title,
-    revision: createHash('sha1').update(content).digest('hex').slice(0, 20),
+    revision: revisionOf(content),
     tasks,
     lineCount: content.split('\n').length,
     bytes: Buffer.byteLength(content, 'utf8'),
@@ -1001,6 +1021,21 @@ export async function readDocument(root, rawFile) {
     updatedAt: info.mtimeMs,
     watchedAt: Date.now(),
   }
+}
+
+export async function readDocument(root, rawFile) {
+  const { file, full } = checklistPath(root, rawFile)
+  const parsed = parseChecklistFileName(file)
+  if (parsed === null) {
+    throw new HttpError(400, 'invalid-file', 'Checklist filenames must start with YYYY-MM-DD')
+  }
+  const { content, info } = await readBoundedFile(root, full, {
+    missingMessage: 'That checklist does not exist yet',
+    notRegularMessage: 'The checklist is not a regular file',
+    tooLargeMessage: 'The checklist is larger than 2 MB',
+    readFailedMessage: 'The checklist could not be read',
+  })
+  return buildDocument(root, file, parsed, content, info)
 }
 
 async function toggleTask(body) {
@@ -1031,21 +1066,13 @@ function checklistForDate(files, date) {
 
 async function readChecklistContent(root, rawFile) {
   const { file, full } = checklistPath(root, rawFile)
-  let info
-  try {
-    info = await stat(full)
-  } catch {
-    throw new HttpError(404, 'missing-file', 'That checklist does not exist yet')
-  }
-  if (!info.isFile()) throw new HttpError(400, 'invalid-file', 'The checklist is not a regular file')
-  if (info.size > MAX_FILE_BYTES) {
-    throw new HttpError(413, 'file-too-large', 'The checklist is larger than 2 MB')
-  }
-  try {
-    return { file, full, content: await readFile(full, 'utf8') }
-  } catch {
-    throw new HttpError(500, 'read-failed', 'The checklist could not be read')
-  }
+  const { content } = await readBoundedFile(root, full, {
+    missingMessage: 'That checklist does not exist yet',
+    notRegularMessage: 'The checklist is not a regular file',
+    tooLargeMessage: 'The checklist is larger than 2 MB',
+    readFailedMessage: 'The checklist could not be read',
+  })
+  return { file, full, content }
 }
 
 // Move every unchecked task from the active day to the next calendar day. The
@@ -1129,21 +1156,23 @@ async function rolloverTasks(body) {
 async function mutateDocument(body, mutate) {
   const root = await requireRoot(body.root)
   const { file, full } = checklistPath(root, body.file)
-  const current = await readDocument(root, file)
-  if (typeof body.revision === 'string' && body.revision !== current.revision) {
-    throw new HttpError(409, 'stale', 'The checklist changed on disk. Refreshing the live view.', {
-      document: current,
-    })
+  const parsed = parseChecklistFileName(file)
+  if (parsed === null) {
+    throw new HttpError(400, 'invalid-file', 'Checklist filenames must start with YYYY-MM-DD')
   }
-  const content = await readFile(full, 'utf8')
-  if (createHash('sha1').update(content).digest('hex').slice(0, 20) !== current.revision) {
-    const fresh = await readDocument(root, file)
+  const { content, info, revision } = await readBoundedFile(root, full, {
+    missingMessage: 'That checklist does not exist yet',
+    notRegularMessage: 'The checklist is not a regular file',
+    tooLargeMessage: 'The checklist is larger than 2 MB',
+    readFailedMessage: 'The checklist could not be read',
+  })
+  if (typeof body.revision === 'string' && body.revision !== revision) {
     throw new HttpError(409, 'stale', 'The checklist changed on disk. Refreshing the live view.', {
-      document: fresh,
+      document: buildDocument(root, file, parsed, content, info),
     })
   }
   const next = mutate(content)
-  if (next === content) return current
+  if (next === content) return buildDocument(root, file, parsed, content, info)
   await atomicWrite(full, next)
   return readDocument(root, file)
 }
@@ -1170,22 +1199,6 @@ async function createChecklist(body) {
   const content = `# ${date} · ${title}\n\n`
   await atomicWrite(full, content)
   return readDocument(root, file)
-}
-
-async function atomicWrite(full, content, failureMessage = 'The checklist could not be written') {
-  const directory = path.dirname(full)
-  const temporary = path.join(directory, `.obsidian-task-sync-${randomUUID()}.tmp`)
-  try {
-    await writeFile(temporary, content, 'utf8')
-    await rename(temporary, full)
-  } catch {
-    try {
-      await unlink(temporary)
-    } catch {
-      // Nothing to clean up.
-    }
-    throw new HttpError(500, 'write-failed', failureMessage)
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1290,15 +1303,11 @@ export function parseSkillTree(content) {
   let title = null
   let lane = null
   let fence = null
-  for (let index = 0; index < lines.length; index += 1) {
+  for (let index = frontmatterEndIndex(lines); index < lines.length; index += 1) {
     const line = stripCarriage(lines[index])
-    const fenceMarker = /^\s{0,3}(`{3,}|~{3,})/.exec(line)
-    if (fenceMarker !== null) {
-      if (fence === null) fence = fenceMarker[1][0]
-      else if (fenceMarker[1][0] === fence) fence = null
-      continue
-    }
-    if (fence !== null) continue
+    const nextFence = updateFenceState(line, fence)
+    fence = nextFence.fence
+    if (nextFence.toggled || fence !== null) continue
     const heading = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line)
     if (heading !== null) {
       const level = heading[1].length
@@ -1389,6 +1398,7 @@ function requireTreeFile(rawFile) {
   const file = rawFile.trim()
   if (
     file.length === 0 ||
+    hasControlChars(file) ||
     path.basename(file) !== file ||
     file.includes('/') ||
     file.includes('\\') ||
@@ -1402,35 +1412,13 @@ function requireTreeFile(rawFile) {
 function treePath(root, rawFile) {
   const file = requireTreeFile(rawFile)
   const full = path.resolve(root, file)
-  const relative = path.relative(root, full)
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+  if (!isInsideRoot(root, full)) {
     throw new HttpError(400, 'invalid-file', 'The skill tree file must live inside the Obsidian folder')
   }
   return { file, full }
 }
 
-export async function readTreeDocument(root, rawFile) {
-  const { file, full } = treePath(root, rawFile)
-  const parsedName = parseTreeFileName(file)
-  if (parsedName === null) {
-    throw new HttpError(400, 'invalid-file', 'Skill tree files must be named SkillTrees-<Name>.md')
-  }
-  let info
-  try {
-    info = await stat(full)
-  } catch {
-    throw new HttpError(404, 'missing-file', 'That skill tree does not exist yet')
-  }
-  if (!info.isFile()) throw new HttpError(400, 'invalid-file', 'The skill tree is not a regular file')
-  if (info.size > MAX_FILE_BYTES) {
-    throw new HttpError(413, 'file-too-large', 'The skill tree is larger than 2 MB')
-  }
-  let content
-  try {
-    content = await readFile(full, 'utf8')
-  } catch {
-    throw new HttpError(500, 'read-failed', 'The skill tree could not be read')
-  }
+function buildTreeDocument(root, file, parsedName, content, info) {
   const parsed = parseSkillTree(content)
   if (parsed.nodes.length > MAX_TREE_NODES) {
     throw new HttpError(413, 'tree-too-large', 'This skill tree has more than 2000 nodes')
@@ -1440,7 +1428,7 @@ export async function readTreeDocument(root, rawFile) {
     file,
     name: parsedName.name,
     title: parsed.title ?? `${parsedName.name} Skill Tree`,
-    revision: createHash('sha1').update(content).digest('hex').slice(0, 20),
+    revision: revisionOf(content),
     lanes: parsed.lanes,
     nodes: parsed.nodes,
     checkedCount: parsed.checkedCount,
@@ -1452,6 +1440,21 @@ export async function readTreeDocument(root, rawFile) {
     updatedAt: info.mtimeMs,
     watchedAt: Date.now(),
   }
+}
+
+export async function readTreeDocument(root, rawFile) {
+  const { file, full } = treePath(root, rawFile)
+  const parsedName = parseTreeFileName(file)
+  if (parsedName === null) {
+    throw new HttpError(400, 'invalid-file', 'Skill tree files must be named SkillTrees-<Name>.md')
+  }
+  const { content, info } = await readBoundedFile(root, full, {
+    missingMessage: 'That skill tree does not exist yet',
+    notRegularMessage: 'The skill tree is not a regular file',
+    tooLargeMessage: 'The skill tree is larger than 2 MB',
+    readFailedMessage: 'The skill tree could not be read',
+  })
+  return buildTreeDocument(root, file, parsedName, content, info)
 }
 
 export async function requireTreeDocument(rawRoot, rawFile) {
@@ -1472,21 +1475,23 @@ async function toggleSkillTreeNode(body) {
 async function mutateTree(body, mutate) {
   const root = await requireRoot(body.root)
   const { file, full } = treePath(root, body.file)
-  const current = await readTreeDocument(root, file)
-  if (typeof body.revision === 'string' && body.revision !== current.revision) {
-    throw new HttpError(409, 'stale', 'The skill tree changed on disk. Refreshing the live view.', {
-      document: current,
-    })
+  const parsedName = parseTreeFileName(file)
+  if (parsedName === null) {
+    throw new HttpError(400, 'invalid-file', 'Skill tree files must be named SkillTrees-<Name>.md')
   }
-  const content = await readFile(full, 'utf8')
-  if (createHash('sha1').update(content).digest('hex').slice(0, 20) !== current.revision) {
-    const fresh = await readTreeDocument(root, file)
+  const { content, info, revision } = await readBoundedFile(root, full, {
+    missingMessage: 'That skill tree does not exist yet',
+    notRegularMessage: 'The skill tree is not a regular file',
+    tooLargeMessage: 'The skill tree is larger than 2 MB',
+    readFailedMessage: 'The skill tree could not be read',
+  })
+  if (typeof body.revision === 'string' && body.revision !== revision) {
     throw new HttpError(409, 'stale', 'The skill tree changed on disk. Refreshing the live view.', {
-      document: fresh,
+      document: buildTreeDocument(root, file, parsedName, content, info),
     })
   }
   const next = mutate(content)
-  if (next === content) return current
+  if (next === content) return buildTreeDocument(root, file, parsedName, content, info)
   await atomicWrite(full, next, 'The skill tree could not be written')
   return readTreeDocument(root, file)
 }

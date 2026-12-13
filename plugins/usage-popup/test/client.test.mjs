@@ -5,150 +5,9 @@
 // service. This locks in the entry-point contract: no sidebar cell of its own,
 // one root overlay, one `plugin-launcher` tool registration, and only the null
 // save-token composer cell.
-import { createRequire } from 'node:module'
-import fs from 'node:fs'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { loadClientModule } from './_harness.mjs'
 
-const require = createRequire(import.meta.url)
-const here = path.dirname(fileURLToPath(import.meta.url))
-const workspace = path.resolve(here, '..', '..', '..')
-const tsCandidates = [
-  path.join(here, '..', 'node_modules', 'typescript'), // self-contained install
-  path.join(workspace, 'usage-popup', 'node_modules', 'typescript'), // source-machine fallback
-]
-
-let ts
-for (const candidate of tsCandidates) {
-  try {
-    ts = require(candidate)
-    break
-  } catch {
-    // try the next candidate
-  }
-}
-if (ts === undefined) {
-  console.error(`Cannot load typescript; looked in:\n${tsCandidates.map((candidate) => `  ${candidate}`).join('\n')}`)
-  process.exit(1)
-}
-
-const sourcePath = path.join(here, '..', 'src', 'index.tsx')
-const source = fs.readFileSync(sourcePath, 'utf8')
-const js = ts.transpileModule(source, {
-  compilerOptions: {
-    target: 'ES2022',
-    module: 'CommonJS',
-    jsx: ts.JsxEmit.ReactJSX,
-    esModuleInterop: true,
-  },
-}).outputText
-
-const store = new Map()
-const localStorageStub = {
-  get length() {
-    return store.size
-  },
-  key(index) {
-    return Array.from(store.keys())[index] ?? null
-  },
-  getItem(key) {
-    return store.has(key) ? store.get(key) : null
-  },
-  setItem(key, value) {
-    store.set(key, String(value))
-  },
-  removeItem(key) {
-    store.delete(key)
-  },
-  clear() {
-    store.clear()
-  },
-}
-
-const windowStub = {
-  localStorage: localStorageStub,
-  btoa: (value) => Buffer.from(String(value), 'binary').toString('base64'),
-  atob: (value) => Buffer.from(String(value), 'base64').toString('binary'),
-  addEventListener() {},
-  removeEventListener() {},
-  dispatchEvent() {},
-  setTimeout,
-  clearTimeout,
-  setInterval,
-  clearInterval,
-  requestAnimationFrame: (fn) => setTimeout(fn, 0),
-  cancelAnimationFrame() {},
-  innerWidth: 1280,
-  innerHeight: 800,
-  getComputedStyle: () => ({ getPropertyValue: () => '' }),
-  confirm: () => false,
-}
-
-const documentStub = {
-  body: {},
-  documentElement: { hasAttribute: () => false },
-  querySelector: () => null,
-  querySelectorAll: () => [],
-  addEventListener() {},
-  removeEventListener() {},
-  visibilityState: 'visible',
-}
-
-class BroadcastChannelStub {
-  postMessage() {}
-  addEventListener() {}
-  removeEventListener() {}
-  close() {}
-}
-
-const reactStub = {
-  Fragment: Symbol('Fragment'),
-  createElement: (type, props, ...children) => ({ type, props, children }),
-  useEffect() {},
-  useLayoutEffect() {},
-  useMemo: (factory) => factory(),
-  useRef: (value) => ({ current: value }),
-  useState: (value) => [typeof value === 'function' ? value() : value, () => {}],
-}
-const jsxRuntimeStub = {
-  Fragment: Symbol('Fragment'),
-  jsx: () => ({}),
-  jsxs: () => ({}),
-  jsxDEV: () => ({}),
-}
-const reactDomStub = { createPortal: () => ({}) }
-const stubRequire = (id) => {
-  if (id === 'react') return reactStub
-  if (id === 'react/jsx-runtime') return jsxRuntimeStub
-  if (id === 'react-dom') return reactDomStub
-  throw new Error(`unexpected require("${id}")`)
-}
-
-const moduleRecord = { exports: {} }
-const evaluate = new Function(
-  'require',
-  'module',
-  'exports',
-  'window',
-  'document',
-  'localStorage',
-  'BroadcastChannel',
-  'fetch',
-  'navigator',
-  js,
-)
-evaluate(
-  stubRequire,
-  moduleRecord,
-  moduleRecord.exports,
-  windowStub,
-  documentStub,
-  localStorageStub,
-  BroadcastChannelStub,
-  () => Promise.reject(new Error('no network in tests')),
-  { userAgent: 'node' },
-)
-const plugin = moduleRecord.exports
+const { plugin, windowStub } = await loadClientModule()
 
 let pass = 0
 let fail = 0
@@ -243,6 +102,27 @@ check(
   'live projection raises the chat total',
 )
 check(plugin.buildChatOptions([], null, 0).length === 0, 'empty ledger yields no options')
+
+// Regression: launcherRegistry validates tool registration and isolates throwing onOpen().
+{
+  const host = { console: { error() {} } }
+  const reg = plugin.launcherRegistry(host)
+  let threw = false
+  try {
+    reg.register({ id: ' ', label: 'bad', onOpen() {} })
+  } catch {
+    threw = true
+  }
+  check(threw, 'launcherRegistry rejects blank tool.id')
+  reg.register({
+    id: 'usage-popup.broken',
+    label: 'Broken',
+    onOpen() {
+      throw new Error('boom')
+    },
+  })
+  check(reg.select('usage-popup.broken') === true, 'launcherRegistry.select isolates throwing onOpen()')
+}
 
 console.log(`\n${pass} checks passed${fail === 0 ? '' : `, ${fail} failed`}`)
 process.exit(fail === 0 ? 0 : 1)

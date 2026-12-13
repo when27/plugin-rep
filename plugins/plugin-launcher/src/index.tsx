@@ -19,6 +19,7 @@ import {
   useId,
   useLayoutEffect,
   useRef,
+  useState,
   useSyncExternalStore,
 } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
@@ -94,7 +95,6 @@ export function createLauncherRegistry(host: any = defaultHost()): LauncherRegis
   const tools = new Map<string, LauncherTool>()
   const listeners = new Set<() => void>()
   let cached: LauncherTool[] | null = null
-  let disposed = false
 
   const emit = (): void => {
     for (const listener of Array.from(listeners)) {
@@ -109,7 +109,6 @@ export function createLauncherRegistry(host: any = defaultHost()): LauncherRegis
   return {
     version: 1,
     register(tool: LauncherTool) {
-      if (disposed) throw new Error('plugin-launcher: registry was disposed')
       const entry = normalizeTool(tool)
       // A re-registration under the same id replaces the old row.
       tools.set(entry.id, entry)
@@ -342,8 +341,14 @@ export function LauncherButton({
   controller: LauncherController
 }) {
   const open = useLauncherOpen(controller)
+  const [hovered, setHovered] = useState(false)
   const iconSize = wide ? 15 : 17
-  const idleColor = 'var(--dsw-alias-label-secondary, inherit)'
+  const idleColor = hovered
+    ? 'var(--dsw-alias-label-primary, inherit)'
+    : 'var(--dsw-alias-label-secondary, inherit)'
+  const idleBackground = hovered
+    ? 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.14))'
+    : 'transparent'
   const activeBackground = 'rgba(126, 224, 189, 0.14)'
   const activeColor = '#7ee0bd'
   const style: CSSProperties = {
@@ -358,7 +363,7 @@ export function LauncherButton({
     padding: wide ? '0 9px' : 0,
     border: 0,
     borderRadius: 8,
-    background: open ? activeBackground : 'transparent',
+    background: open ? activeBackground : idleBackground,
     color: open ? activeColor : idleColor,
     font: 'inherit',
     fontSize: 12,
@@ -375,18 +380,8 @@ export function LauncherButton({
       aria-haspopup="dialog"
       aria-pressed={open}
       onClick={() => controller.toggle()}
-      onMouseEnter={(event) => {
-        event.currentTarget.style.background = open
-          ? activeBackground
-          : 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,.14))'
-        event.currentTarget.style.color = open
-          ? activeColor
-          : 'var(--dsw-alias-label-primary, inherit)'
-      }}
-      onMouseLeave={(event) => {
-        event.currentTarget.style.background = open ? activeBackground : 'transparent'
-        event.currentTarget.style.color = open ? activeColor : idleColor
-      }}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
     >
       <LauncherGlyph size={iconSize} />
       {wide ? (
@@ -589,9 +584,9 @@ export function runTool(
   controller: LauncherController,
   id: string,
 ): boolean {
-  const launched = registry.select(id)
-  if (launched) controller.setOpen(false)
-  return launched
+  if (registry.get(id) === null) return false
+  controller.setOpen(false)
+  return registry.select(id)
 }
 
 // ---------------------------------------------------------------------------

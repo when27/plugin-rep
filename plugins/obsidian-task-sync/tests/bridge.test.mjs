@@ -393,6 +393,11 @@ try {
   })
   assert.equal(badOrigin.status, 403)
 
+  const badEventFile = await fetch(
+    `${origin}/obsidian-task-sync/events?root=${encodeURIComponent(root)}&file=not-a-checklist.md&token=${encodeURIComponent(token)}`,
+  )
+  assert.equal(badEventFile.status, 400)
+
   console.log('bridge integration test passed')
 } finally {
   await new Promise((resolve) => server.close(resolve))
