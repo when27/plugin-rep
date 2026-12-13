@@ -1,16 +1,16 @@
 {
-  "bootedAt": "2026-11-22T21:08:59.719Z",
+  "bootedAt": "2026-12-06T21:26:04.573Z",
   "created": [
     {
-      "id": "session-439d6ca1-0c99-496b-b75a-015f25117e1f",
+      "id": "session-7afe6a07-898d-4c3c-800d-494891f6f57c",
       "preset": "standard",
       "subagent": false,
-      "at": "2026-11-22T21:09:06.876Z"
+      "at": "2026-12-06T21:26:17.798Z"
     }
   ],
   "guard": [
     {
-      "id": "439d6ca1-0c99-496b-b75a-015f25117e1f",
+      "id": "7afe6a07-898d-4c3c-800d-494891f6f57c",
       "role": "other",
       "preset": "standard"
     }
