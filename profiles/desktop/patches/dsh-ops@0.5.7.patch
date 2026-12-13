@@ -1,0 +1,39 @@
+diff --git a/package.json b/package.json
+index 052efe7..2d0fc3b 100644
+--- a/package.json
++++ b/package.json
+@@ -213,8 +213,8 @@
+     "stage:niubash": "node scripts/lib/build/niubash.mjs"
+   },
+   "peerDependencies": {
+-    "@deepseek-ai/cordis": "~4.1.0 || 4.2.0-alpha.1",
+-    "@deepseek-ai/dsh": ">=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2"
++    "@deepseek-ai/cordis": "~4.1.0 || ~4.2.0",
++    "@deepseek-ai/dsh": ">=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2 || ^0.3.0-rc.1"
+   },
+   "peerDependenciesMeta": {
+     "@deepseek-ai/cordis": {
+@@ -275,7 +275,7 @@
+   },
+   "engines": {
+     "node": "^22.19 || >=24",
+-    "dsh": ">=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2"
++    "dsh": ">=0.2.2-rc.1 <0.2.3-0 || 0.2.3-alpha.2 || ^0.3.0-rc.1"
+   },
+   "optionalDependencies": {}
+ }
+diff --git a/presets/ops-ptc.patch.yml b/presets/ops-ptc.patch.yml
+index 6e96b3d..8fea667 100644
+--- a/presets/ops-ptc.patch.yml
++++ b/presets/ops-ptc.patch.yml
+@@ -131,8 +131,8 @@
+             config:
+               fetch: true
+               searchTimeoutMs: 60000
+-          - id: tool-executor-ptc
+-            name: '@deepseek-ai/dsh-tool-executor-ptc'
++          - id: tool-registry-ptc
++            name: '@deepseek-ai/dsh-tool-registry-ptc'
+           - id: present
+             name: '@deepseek-ai/dsh-tool-present'
+           - id: tool-plugin-manager

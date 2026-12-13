@@ -42,6 +42,7 @@ const ctx = {
 apply(ctx)
 assert.equal(registered?.path, '/obsidian-task-sync')
 assert.equal(registered?.kind, 'prefix')
+assert.equal(registered?.auth, 'required')
 assert.equal(typeof registered?.handler, 'function')
 assert.equal(typeof injectListener, 'function')
 
@@ -397,6 +398,60 @@ try {
     `${origin}/obsidian-task-sync/events?root=${encodeURIComponent(root)}&file=not-a-checklist.md&token=${encodeURIComponent(token)}`,
   )
   assert.equal(badEventFile.status, 400)
+
+  // DSH 0.3.0-rc.1 PeerScope admission (connection.admit removed): webServer
+  // passes an admitted PeerScope as the 3rd handler argument.
+  let peerRegistered = null
+  apply({
+    effect(callback) {
+      callback()
+      return () => {}
+    },
+    on() {
+      return () => {}
+    },
+    get() {
+      return undefined
+    },
+    webServer: {
+      register(route) {
+        peerRegistered = route
+        return () => {}
+      },
+    },
+  })
+  assert.equal(peerRegistered?.auth, 'required')
+
+  let currentPeer = undefined
+  const peerServer = createServer((request, response) => {
+    void peerRegistered.handler(request, response, currentPeer)
+  })
+  await new Promise((resolve, reject) => {
+    peerServer.once('error', reject)
+    peerServer.listen(0, '127.0.0.1', resolve)
+  })
+  try {
+    const peerOrigin = `http://127.0.0.1:${peerServer.address().port}`
+
+    currentPeer = undefined
+    const noPeerRes = await fetch(`${peerOrigin}/obsidian-task-sync/bootstrap`)
+    assert.equal(noPeerRes.status, 401)
+
+    const abortedController = new AbortController()
+    abortedController.abort()
+    currentPeer = { id: 'p-expired', signal: abortedController.signal }
+    const expiredPeerRes = await fetch(`${peerOrigin}/obsidian-task-sync/bootstrap`)
+    assert.equal(expiredPeerRes.status, 401)
+
+    currentPeer = { id: 'p-live', signal: new AbortController().signal }
+    const livePeerRes = await fetch(`${peerOrigin}/obsidian-task-sync/bootstrap`)
+    assert.equal(livePeerRes.status, 200)
+    const livePeerData = await livePeerRes.json()
+    assert.equal(livePeerData.token, token)
+    assert.equal(livePeerData.apiVersion, 1)
+  } finally {
+    await new Promise((resolve) => peerServer.close(resolve))
+  }
 
   console.log('bridge integration test passed')
 } finally {

@@ -11,7 +11,7 @@ A DeepSeek Harness plugin that bridges an Obsidian vault folder into the Web UI.
 | [`src/client.tsx`](./src/client.tsx) | Web client entrypoint (`name`, `inject = ['slots', 'locale']`, `apply(ctx)`): registers `obsidian-task-sync.checklist` into `plugin-launcher`, mounts the `shell.overlay` widget, and hosts `BridgeApi`/`ChecklistBridge`, `ChecklistApp`, `SkillTreeApp`, `FocusTimer`, and `FloatingWidget`. |
 | [`src/client/`](./src/client/) | Extracted client modules: `launcher.ts` (v1 registry contract with `normalizeTool` and `select()` error isolation), `locale.ts` (`en`/`zh` dictionaries), `skill-tree-model.ts` (rank model and tidy tree layout), and `styles.css`. |
 | [`scripts/build.mjs`](./scripts/build.mjs) | Build script: bundles `src/client.tsx`, `src/client/*.ts`, and `src/client/styles.css` into `dist/client.js` (`window.__ModuleLoader__` format) and copies `src/host.js` + `src/host/*.js` into `dist/index.js` + `dist/host/*.js`. |
-| [`package.json`](./package.json) | Package manifest `obsidian-task-sync@0.1.0` (`main`/`exports`, `files` including `dist/host/*.js`, `dsh.bundle`/`dsh.client` injecting `@deepseek-ai/dsh-client-ui-renderer`, `build`/`test`/`pack`/`prepack` scripts). |
+| [`package.json`](./package.json) | Package manifest `obsidian-task-sync@0.1.0` (`main`/`exports`, `files` including `dist/host/*.js`, `dsh.bundle`/`dsh.client` injecting `@deepseek-ai/dsh-client-ui-renderer` and `@deepseek-ai/dsh-client-locale`, `engines.dsh ^0.3.0-rc.1`, peer deps Cordis `~4.2.0` / React 18/19, `build`/`test`/`pack`/`prepack` scripts). |
 | [`cordis.patch.yml`](./cordis.patch.yml) | Profile bundle patch inserting the `obsidian-task-sync` row. |
 | [`locale/en.json`](./locale/en.json) & [`locale/zh.json`](./locale/zh.json) | Bundle metadata strings used by the Web UI locale registry. |
 | [`icon.svg`](./icon.svg) | Bundle icon (64×64 SVG). |
@@ -25,7 +25,7 @@ A DeepSeek Harness plugin that bridges an Obsidian vault folder into the Web UI.
 ## How It Works & Wiring
 
 - **Entrypoints & Mounting:** `cordis.patch.yml` inserts `obsidian-task-sync`; `dsh.client` loads `dist/client.js` and the host mounts `/obsidian-task-sync/*` + SSE on the Harness Web server.
-- **Token/authentication:** a per-process random token is injected via `webserver/index-inject` (`__OBSIDIAN_TASK_SYNC__`) or fetched via `GET /obsidian-task-sync/bootstrap` (admitted by Harness Connection). All token comparisons use `crypto.timingSafeEqual`, and cross-origin `Origin`/`Sec-Fetch-Site` requests are rejected.
+- **Token/authentication:** a per-process random token is injected via `webserver/index-inject` (`__OBSIDIAN_TASK_SYNC__`) or fetched via `GET /obsidian-task-sync/bootstrap` (admitted via `dsh-host-webserver` `auth: 'required'` `PeerScope` on DSH `0.3.0-rc.1+`, with legacy `connection.admit()` fallback). All token comparisons use `crypto.timingSafeEqual`, and cross-origin `Origin`/`Sec-Fetch-Site` requests are rejected.
 - **File conventions & safety:** checklists are `YYYY-MM-DD-Checklist-<Title>.md`; skill trees are `SkillTrees-<Name>.md`. Control characters, traversal, and symlinks pointing outside the vault root are rejected. Writes use temp-file + `rename` with Windows lock retries.
 - **Live sync:** `fs.watch(..., { persistent: false })` pushes edits over SSE; a 6-second poll activates only when SSE is degraded (`status !== 'live'`) without overwriting `'polling'` back to `'live'`.
 - **Related Docs:** [`README.md`](./README.md) for user/format docs; [`../../AGENTS.md`](../../AGENTS.md) for restore steps.

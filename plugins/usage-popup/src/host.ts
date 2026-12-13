@@ -32,7 +32,7 @@ function registerRoutes(
   const register = (webServer: any): void => {
     try {
       if (isDisposed() || !webServer || typeof webServer.register !== 'function') return
-      const dispose = webServer.register({ kind: 'prefix', path: ROUTE_PREFIX, handler })
+      const dispose = webServer.register({ kind: 'prefix', path: ROUTE_PREFIX, auth: 'required', handler })
       if (typeof dispose === 'function') {
         if (isDisposed()) dispose()
         else disposers.push(dispose)

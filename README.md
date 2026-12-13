@@ -28,7 +28,7 @@ npm run pack:all   # rebuild and pack all three plugin .tgz tarballs
 
 ## Restore onto a machine
 
-1. Install DSH (`^0.2.2-rc.1`, Node ≥ 20, pnpm).
+1. Install DSH (`^0.3.0-rc.1`, Node ≥ 20, pnpm).
 2. Copy `profiles/desktop/*` into `%USERPROFILE%\.dsh\profiles\desktop\` (macOS/Linux: `~/.dsh/profiles/desktop/`). Keep `cordis.yml` as `[]`.
 3. Update the `link:`/`file:` paths in the live profile's `package.json` to point at your repo checkout:
    ```jsonc
@@ -38,7 +38,7 @@ npm run pack:all   # rebuild and pack all three plugin .tgz tarballs
    "plugin-launcher": "file:<repo>/plugins/plugin-launcher/plugin-launcher-0.1.0.tgz",
    "usage-popup": "file:<repo>/plugins/usage-popup/usage-popup-0.3.0.tgz"
    ```
-4. Run `pnpm install` inside `~/.dsh/profiles/desktop/` (never in the repo root for profile deps).
+4. Run `pnpm install` inside `~/.dsh/profiles/desktop/` (never in the repo root for profile deps; use `pnpm install --force` when refreshing rebuilt local `.tgz` tarballs in place).
 5. If `node_modules/dsh-ops/presets/ops-ptc.patch.yml` exists, rename it to `ops-ptc.patch.yml.disabled` before starting DSH.
 6. Copy `skills/modern-web-guidance` into `~/.dsh/skills/` (global) or `<project>/.dsh/skills/` (project-level).
 7. Quit DSH from the tray and restart it fully, then open a **new** session so the Architect preset applies.

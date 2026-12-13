@@ -15,7 +15,7 @@ A two-half DeepSeek Harness plugin that keeps a true-sync token and cost ledger.
 | [`src/host/transport.ts`](./src/host/transport.ts) | Global `fetch` wrapper: injects `stream_options.include_usage` on `POST /chat/completions`, observes `POST` model endpoints only, uses high-water `Math.max` for cumulative SSE `server_tool_use` frames, and restores cleanly without clobbering newer wrappers. |
 | [`scripts/build.mjs`](./scripts/build.mjs) | TypeScript compiler build: bundles `src/index.tsx` + `src/client/**/*.ts(x)` into `dist/client.js` (`window.__ModuleLoader__` factory with internal module map) and emits ESM host modules (`dist/index.js`, `dist/host/*.js`). |
 | [`dist/`](./dist/) | Generated host (`dist/index.js`, `dist/host/*.js`) and client (`dist/client.js`) build output. |
-| [`package.json`](./package.json) | Package manifest `usage-popup@0.3.0` (`main`/`exports`, `files`, `dsh.bundle`/`dsh.client`, `build`/`test`/`prepack` scripts). |
+| [`package.json`](./package.json) | Package manifest `usage-popup@0.3.0` (`main`/`exports`, `files`, `dsh.bundle`/`dsh.client`, `engines.dsh ^0.3.0-rc.1`, peer deps Cordis `~4.2.0` / React 18/19, `build`/`test`/`prepack` scripts). |
 | [`cordis.patch.yml`](./cordis.patch.yml) | Profile bundle patch inserting the `usage-popup` row. |
 | [`ARCHITECTURE.md`](./ARCHITECTURE.md) | Deep-dive maintenance map: architecture diagram, Cordis injection/slot contracts, attribution rules, release checklist, failure modes, and invariants. |
 | [`test/_harness.mjs`](./test/_harness.mjs) | Shared test harness: isolated `os.tmpdir()` host transpile (no `test/.build/` dirt) and in-memory multi-file client bundle evaluator. |

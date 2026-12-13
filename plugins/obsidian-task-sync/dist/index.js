@@ -74,7 +74,8 @@ export function apply(ctx) {
       ctx.webServer.register({
         kind: 'prefix',
         path: ROUTE,
-        handler: (request, response) => handleHttp(request, response, resolveConnection),
+        auth: 'required',
+        handler: (request, response, peer) => handleHttp(request, response, resolveConnection, peer),
       }),
     'obsidian-task-sync: IPC bridge',
   )
@@ -115,7 +116,7 @@ export function __sessionToken() {
 // deliberately serves only GET/HEAD. This raw HTTP handler adapts the request to
 // a Fetch Request so the bridge can accept both methods, then writes the Fetch
 // Response back to the Node socket (including a streaming SSE body).
-export async function handleHttp(req, res, resolveConnection = () => undefined) {
+export async function handleHttp(req, res, resolveConnection = () => undefined, peer = undefined) {
   const controller = new AbortController()
   res.on('close', () => controller.abort())
   try {
@@ -135,7 +136,7 @@ export async function handleHttp(req, res, resolveConnection = () => undefined) 
       body,
       signal: controller.signal,
     })
-    const response = await handleRoute(request, resolveConnection)
+    const response = await handleRoute(request, resolveConnection, peer)
     await writeNodeResponse(req, res, response)
   } catch (error) {
     if (res.headersSent) {
@@ -238,7 +239,7 @@ function sendNodeJson(res, status, value) {
 // HTTP bridge
 // ---------------------------------------------------------------------------
 
-async function handleRoute(request, resolveConnection = () => undefined) {
+async function handleRoute(request, resolveConnection = () => undefined, peer = undefined) {
   const url = new URL(request.url)
   try {
     assertSameOrigin(request, url)
@@ -246,7 +247,7 @@ async function handleRoute(request, resolveConnection = () => undefined) {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
         throw new HttpError(405, 'method-not-allowed', 'The checklist bridge bootstrap accepts GET')
       }
-      await authorizeBootstrap(request, resolveConnection)
+      await authorizeBootstrap(request, resolveConnection, peer)
       return json(bootPayload())
     }
     if (url.pathname === `${ROUTE}/events`) {
@@ -335,11 +336,17 @@ function assertSameOrigin(request, url) {
 
 // A page that loaded before this plugin was installed (or before the desktop
 // boot payload was collected) has no injected token yet. The bootstrap route
-// hands the token to the page only after the Harness Connection service admits
-// the request against its signed browser session — there is no unauthenticated
-// token endpoint. `dsh-app://app` requests reach this route through the desktop
-// forwarder, which preserves that same authenticated cookie.
-async function authorizeBootstrap(request, resolveConnection) {
+// hands the token to the page only after the Harness webServer/Connection
+// admits the request: on DSH 0.3.0-rc.1+, `webServer` enforces `auth: 'required'`
+// and passes the admitted `PeerScope` as the 3rd handler argument; older hosts
+// fall back to `connection.admit(request)`.
+async function authorizeBootstrap(request, resolveConnection, peer) {
+  if (peer !== null && peer !== undefined && typeof peer === 'object') {
+    if (peer.signal?.aborted === true) {
+      throw new HttpError(401, 'unauthorized', 'The Harness session has expired')
+    }
+    return
+  }
   const connection = typeof resolveConnection === 'function' ? resolveConnection() : undefined
   if (connection === null || connection === undefined || typeof connection.admit !== 'function') {
     throw new HttpError(

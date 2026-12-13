@@ -92,7 +92,7 @@ The last command produces `obsidian-task-sync-0.1.0.tgz`. Install that tarball a
 a profile bundle with Plugin Manager, then enable **Obsidian task sync**. Its
 **Obsidian checklist** row appears in the unified Plugin Tools menu beside Settings.
 
-Requires DeepSeek Harness `^0.2.2-rc.1` for the Web GUI, React 18, and Node 20+.
+Requires DeepSeek Harness `^0.3.0-rc.1` for the Web GUI, React 18/19, and Node 20+.
 
 ## First run
 

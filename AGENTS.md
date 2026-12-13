@@ -50,7 +50,7 @@ Root [`package.json`](./package.json) provides unified scripts via [`scripts/run
 
 ## Restore and restart
 
-1. **Install DSH** (`^0.2.2-rc.1`, Node ≥ 20, pnpm).
+1. **Install DSH** (`^0.3.0-rc.1`, Node ≥ 20, pnpm).
 2. **Restore profile:** copy `profiles/desktop/*` into `%USERPROFILE%\.dsh\profiles\desktop\` (macOS/Linux: `~/.dsh/profiles/desktop/`). Keep `cordis.yml` as `[]`.
 3. **Adjust local paths** in the live profile's `package.json`:
    ```jsonc
@@ -60,7 +60,7 @@ Root [`package.json`](./package.json) provides unified scripts via [`scripts/run
    "plugin-launcher": "file:<repo>/plugins/plugin-launcher/plugin-launcher-0.1.0.tgz",
    "usage-popup": "file:<repo>/plugins/usage-popup/usage-popup-0.3.0.tgz"
    ```
-4. **Install profile deps:** `cd ~/.dsh/profiles/desktop && pnpm install`.
+4. **Install profile deps:** `cd ~/.dsh/profiles/desktop && pnpm install` (use `pnpm install --force` when refreshing rebuilt local `.tgz` tarballs in place).
 5. **Resolve `dsh-ops` preset conflict (if present):** rename `node_modules/dsh-ops/presets/ops-ptc.patch.yml` to `ops-ptc.patch.yml.disabled` before starting DSH. (`disabled: true` does not remove an existing preset row.)
 6. **Restore skill:** copy `skills/modern-web-guidance` into `~/.dsh/skills/` (global) or `<project>/.dsh/skills/` (project-level).
 7. **Restart DSH fully** (quit from tray, not just page refresh) and start a **new session**.

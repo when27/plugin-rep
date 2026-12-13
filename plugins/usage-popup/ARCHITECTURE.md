@@ -1,6 +1,6 @@
 # usage-popup (True-sync ledger) — Architecture & Maintenance Map
 
-**Snapshot:** plugin `0.3.0`, DSH Desktop `0.2.2-rc.1`, 2026-11-18.
+**Snapshot:** plugin `0.3.0`, DSH Desktop `0.3.0-rc.1`.
 **Audience:** agents and developers changing this plugin. It records DSH client
 internals that had to be reverse-engineered from the installed `app.asar`
 (`dsh-client-ui-session`, `dsh-client-ui-layout`, `dsh-client-ui-sidebar`,
